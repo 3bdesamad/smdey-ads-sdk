@@ -13,55 +13,98 @@ import com.google.android.ump.ConsentRequestParameters;
 import com.google.android.ump.FormError;
 import com.google.android.ump.UserMessagingPlatform;
 import com.smdey.ads.sdk.AdsConfig;
+import com.smdey.ads.sdk.AdsSdk;
 import com.smdey.ads.sdk.callbacks.ConsentCallback;
 import com.smdey.ads.sdk.core.AppExecutors;
+import com.smdey.ads.sdk.core.LifecycleGuard;
+import com.smdey.ads.sdk.core.NetworkStateMonitor;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class ConsentManager {
 
-    private final ConsentInformation consentInformation;
+    private final Context appContext;
     private final AdsConfig config;
     private final AtomicBoolean isGatheringConsent = new AtomicBoolean(false);
     private final List<ConsentCallback> pendingCallbacks = new ArrayList<>();
+    private volatile ConsentInformation consentInformation;
 
     public ConsentManager(@NonNull Context context, @NonNull AdsConfig config) {
+        this.appContext = context.getApplicationContext();
         this.config = config;
-        this.consentInformation = UserMessagingPlatform.getConsentInformation(context);
+    }
+
+    @NonNull
+    private ConsentInformation getConsentInformation() {
+        ConsentInformation local = consentInformation;
+        if (local == null) {
+            synchronized (this) {
+                local = consentInformation;
+                if (local == null) {
+                    local = UserMessagingPlatform.getConsentInformation(appContext);
+                    consentInformation = local;
+                }
+            }
+        }
+        return local;
     }
 
     public boolean canRequestAds() {
-        return consentInformation.canRequestAds();
+        return getConsentInformation().canRequestAds();
     }
 
     public void gatherConsent(@NonNull Activity activity, @Nullable ConsentCallback consentCallback) {
+        if (!LifecycleGuard.isActivityValid(activity)) {
+            if (consentCallback != null) {
+                AppExecutors.getInstance().mainThread().execute(consentCallback::onConsentCompleted);
+            }
+            return;
+        }
+
         enqueueCallback(consentCallback);
 
         if (!isGatheringConsent.compareAndSet(false, true)) {
             return;
         }
 
+        if (!NetworkStateMonitor.isOnline()) {
+            isGatheringConsent.set(false);
+            dispatchCallbacks();
+            return;
+        }
+
+        final ConsentInformation info = getConsentInformation();
+        final WeakReference<Activity> activityRef = new WeakReference<>(activity);
         ConsentRequestParameters params = getConsentRequestParameters(activity);
 
-        consentInformation.requestConsentInfoUpdate(
+        info.requestConsentInfoUpdate(
                 activity,
                 params,
                 () -> {
-                    Log.i(config.getTag(), "✅ Consent - Info update succeeded. Status: "
-                            + consentInformation.getConsentStatus()
-                            + ", canRequestAds: " + canRequestAds());
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "✅ Consent - Info update succeeded. Status: "
+                                + info.getConsentStatus()
+                                + ", canRequestAds: " + info.canRequestAds());
+                    }
+                    Activity validActivity = resolveValidActivity(activityRef);
+                    if (validActivity == null) {
+                        isGatheringConsent.set(false);
+                        dispatchCallbacks();
+                        return;
+                    }
                     UserMessagingPlatform.loadAndShowConsentFormIfRequired(
-                            activity,
+                            validActivity,
                             (FormError formError) -> {
                                 isGatheringConsent.set(false);
                                 if (formError != null) {
                                     Log.w(config.getTag(), "❌ Consent - Form error "
                                             + formError.getErrorCode() + ": " + formError.getMessage());
-                                } else {
+                                } else if (config.isDebug()) {
                                     Log.i(config.getTag(), "✅ Consent - Form dismissed or not required. canRequestAds: "
-                                            + canRequestAds());
+                                            + info.canRequestAds());
                                 }
                                 dispatchCallbacks();
                             }
@@ -77,17 +120,21 @@ public final class ConsentManager {
     }
 
     public void reset() {
-        if (consentInformation != null) {
-            consentInformation.reset();
-        }
+        getConsentInformation().reset();
     }
 
     public boolean isPrivacyOptionsRequired() {
-        return consentInformation.getPrivacyOptionsRequirementStatus()
+        return getConsentInformation().getPrivacyOptionsRequirementStatus()
                 == ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED;
     }
 
     public void showPrivacyOptions(@NonNull Activity activity, @Nullable ConsentCallback consentCallback) {
+        if (!LifecycleGuard.isActivityValid(activity)) {
+            if (consentCallback != null) {
+                AppExecutors.getInstance().mainThread().execute(consentCallback::onConsentCompleted);
+            }
+            return;
+        }
         UserMessagingPlatform.showPrivacyOptionsForm(
                 activity,
                 formError -> {
@@ -100,6 +147,21 @@ public final class ConsentManager {
                     }
                 }
         );
+    }
+
+    @Nullable
+    private Activity resolveValidActivity(@NonNull WeakReference<Activity> activityRef) {
+        Activity activity = activityRef.get();
+        if (LifecycleGuard.isActivityValid(activity)) {
+            return activity;
+        }
+        if (AdsSdk.isInitialized()) {
+            Activity current = AdsSdk.getInstance().getCurrentActivity();
+            if (LifecycleGuard.isActivityValid(current)) {
+                return current;
+            }
+        }
+        return null;
     }
 
     private ConsentRequestParameters getConsentRequestParameters(Activity activity) {

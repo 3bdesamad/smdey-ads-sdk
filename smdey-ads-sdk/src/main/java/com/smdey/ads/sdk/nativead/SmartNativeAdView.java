@@ -18,10 +18,12 @@ import androidx.lifecycle.LifecycleOwner;
 import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError;
 import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAd;
 import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdView;
+import com.smdey.ads.sdk.AdsConfig;
 import com.smdey.ads.sdk.AdsSdk;
 import com.smdey.ads.sdk.R;
 import com.smdey.ads.sdk.banner.ShimmerSkeletonView;
 import com.smdey.ads.sdk.core.LifecycleGuard;
+import com.smdey.ads.sdk.core.NetworkStateMonitor;
 
 import java.lang.ref.WeakReference;
 
@@ -33,6 +35,7 @@ public final class SmartNativeAdView extends FrameLayout implements DefaultLifec
     private View currentRootView;
     private int adLayoutResId = 0;
     private boolean isAttachedToLifecycle = false;
+    private int loadGeneration = 0;
 
     public SmartNativeAdView(@NonNull Context context) {
         this(context, null);
@@ -83,6 +86,43 @@ public final class SmartNativeAdView extends FrameLayout implements DefaultLifec
         }
     }
 
+    private void unbindLifecycle(Context context) {
+        if (!isAttachedToLifecycle) {
+            return;
+        }
+        Activity activity = getActivity(context);
+        if (activity instanceof LifecycleOwner) {
+            ((LifecycleOwner) activity).getLifecycle().removeObserver(this);
+        }
+        isAttachedToLifecycle = false;
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (!isInEditMode()) {
+            bindLifecycle(getContext());
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        if (isInEditMode()) {
+            return;
+        }
+        loadGeneration++;
+        destroyCurrentAd();
+        if (currentRootView != null) {
+            removeView(currentRootView);
+            currentRootView = null;
+        }
+        if (skeletonView != null) {
+            skeletonView.stopShimmer();
+        }
+        unbindLifecycle(getContext());
+    }
+
     public void loadAd() {
         if (adLayoutResId != 0) {
             loadAd(adLayoutResId);
@@ -96,7 +136,10 @@ public final class SmartNativeAdView extends FrameLayout implements DefaultLifec
             return;
         }
 
-        if (AdsSdk.getInstance().isAdsRemoved()) {
+        AdsConfig cfg = AdsSdk.getInstance().getConfig();
+        if (cfg.isAdsRemoved() || !cfg.isNativeEnabled()
+                || cfg.getNativeId() == null || cfg.getNativeId().trim().isEmpty()
+                || !NetworkStateMonitor.isOnline()) {
             hideAll();
             return;
         }
@@ -112,32 +155,37 @@ public final class SmartNativeAdView extends FrameLayout implements DefaultLifec
             currentRootView.setVisibility(GONE);
         }
         setVisibility(VISIBLE);
-        skeletonView.setVisibility(VISIBLE);
-        skeletonView.startShimmer();
+        if (skeletonView != null) {
+            skeletonView.setVisibility(VISIBLE);
+            skeletonView.startShimmer();
+        }
 
-        final WeakReference<Activity> activityRef = new WeakReference<>(activity);
-        AdsSdk.getInstance().nativeAd().load(activity, new NativeAdManager.OnNativeAdLoadedListener() {
-            @Override
-            public void onAdLoaded(@NonNull NativeAd nativeAd) {
-                Activity currentActivity = activityRef.get();
-                if (!LifecycleGuard.isActivityValid(currentActivity)) {
-                    nativeAd.destroy();
-                    return;
-                }
-                displayAd(nativeAd);
-            }
+        final int requestGen = ++loadGeneration;
+        AdsSdk.getInstance().nativeAd().load(activity, new NativeLoadCallback(this, activity, requestGen));
+    }
 
-            @Override
-            public void onAdFailedToLoad(@Nullable LoadAdError error) {
-                Activity currentActivity = activityRef.get();
-                if (!LifecycleGuard.isActivityValid(currentActivity)) {
-                    return;
-                }
-                if (currentNativeAd == null) {
-                    hideAll();
-                }
-            }
-        });
+    private void onLoadSucceeded(@NonNull NativeAd nativeAd, int requestGen) {
+        if (requestGen != loadGeneration || !isAttachedToWindow()) {
+            nativeAd.destroy();
+            return;
+        }
+        displayAd(nativeAd);
+    }
+
+    private void onLoadFailed(int requestGen) {
+        if (requestGen != loadGeneration) {
+            return;
+        }
+        if (skeletonView != null) {
+            skeletonView.stopShimmer();
+            skeletonView.setVisibility(GONE);
+        }
+        if (currentNativeAd != null && currentRootView != null) {
+            currentRootView.setVisibility(VISIBLE);
+            setVisibility(VISIBLE);
+        } else {
+            hideAll();
+        }
     }
 
     private void displayAd(@NonNull NativeAd nativeAd) {
@@ -149,7 +197,6 @@ public final class SmartNativeAdView extends FrameLayout implements DefaultLifec
 
         // 1. Prevent memory leaks: destroy previous ad
         destroyCurrentAd();
-        currentNativeAd = nativeAd;
 
         // 2. Remove previous ad view from layout
         if (currentRootView != null) {
@@ -167,17 +214,24 @@ public final class SmartNativeAdView extends FrameLayout implements DefaultLifec
             nativeAdView = findChildNativeAdView(inflated);
         }
 
-        if (nativeAdView != null) {
-            NativeAdBinder.bind(nativeAdView, nativeAd);
-            currentNativeAdView = nativeAdView;
+        if (nativeAdView == null) {
+            nativeAd.destroy();
+            hideAll();
+            return;
         }
+
+        currentNativeAd = nativeAd;
+        NativeAdBinder.bind(nativeAdView, nativeAd);
+        currentNativeAdView = nativeAdView;
 
         currentRootView = inflated;
         addView(currentRootView);
 
         // 4. Reveal ad and hide skeleton
-        skeletonView.stopShimmer();
-        skeletonView.setVisibility(GONE);
+        if (skeletonView != null) {
+            skeletonView.stopShimmer();
+            skeletonView.setVisibility(GONE);
+        }
         currentRootView.setVisibility(VISIBLE);
         setVisibility(VISIBLE);
     }
@@ -213,13 +267,54 @@ public final class SmartNativeAdView extends FrameLayout implements DefaultLifec
     }
 
     @Override
+    public void onPause(@NonNull LifecycleOwner owner) {
+        if (skeletonView != null) {
+            skeletonView.stopShimmer();
+        }
+    }
+
+    @Override
     public void onDestroy(@NonNull LifecycleOwner owner) {
+        loadGeneration++;
         destroyCurrentAd();
         if (skeletonView != null) {
             skeletonView.stopShimmer();
         }
         owner.getLifecycle().removeObserver(this);
         isAttachedToLifecycle = false;
+    }
+
+    private static final class NativeLoadCallback implements NativeAdManager.OnNativeAdLoadedListener {
+        private final WeakReference<SmartNativeAdView> viewRef;
+        private final WeakReference<Activity> activityRef;
+        private final int requestGen;
+
+        NativeLoadCallback(@NonNull SmartNativeAdView view, @NonNull Activity activity, int requestGen) {
+            this.viewRef = new WeakReference<>(view);
+            this.activityRef = new WeakReference<>(activity);
+            this.requestGen = requestGen;
+        }
+
+        @Override
+        public void onAdLoaded(@NonNull NativeAd nativeAd) {
+            SmartNativeAdView view = viewRef.get();
+            Activity currentActivity = activityRef.get();
+            if (view == null || !LifecycleGuard.isActivityValid(currentActivity)) {
+                nativeAd.destroy();
+                return;
+            }
+            view.onLoadSucceeded(nativeAd, requestGen);
+        }
+
+        @Override
+        public void onAdFailedToLoad(@Nullable LoadAdError error) {
+            SmartNativeAdView view = viewRef.get();
+            Activity currentActivity = activityRef.get();
+            if (view == null || !LifecycleGuard.isActivityValid(currentActivity)) {
+                return;
+            }
+            view.onLoadFailed(requestGen);
+        }
     }
 
     private static Activity getActivity(Context context) {

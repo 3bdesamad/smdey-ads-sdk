@@ -11,6 +11,7 @@ import androidx.annotation.Nullable;
 import com.google.android.libraries.ads.mobile.sdk.MobileAds;
 import com.google.android.libraries.ads.mobile.sdk.initialization.InitializationConfig;
 import com.smdey.ads.sdk.AdsConfig;
+import com.smdey.ads.sdk.AdsSdk;
 import com.smdey.ads.sdk.consent.ConsentManager;
 
 import java.lang.ref.WeakReference;
@@ -36,7 +37,9 @@ public final class SdkGate {
     private final AtomicReference<State> state = new AtomicReference<>(State.IDLE);
     private final AtomicBoolean startupStable = new AtomicBoolean(false);
     private final AtomicBoolean initScheduled = new AtomicBoolean(false);
+    private final AtomicBoolean consentDeferred = new AtomicBoolean(false);
     private final List<Runnable> pendingReadyCallbacks = new ArrayList<>();
+    private final List<Runnable> pendingFailureCallbacks = new ArrayList<>();
 
     public SdkGate(@NonNull Context context, @NonNull AdsConfig config, @NonNull ConsentManager consentManager) {
         this.appContext = context.getApplicationContext();
@@ -54,8 +57,20 @@ public final class SdkGate {
     }
 
     public void ensureInitialized(@NonNull Activity activity, @Nullable Runnable onReady) {
+        ensureInitialized(activity, onReady, null);
+    }
+
+    public void ensureInitialized(@NonNull Activity activity, @Nullable Runnable onReady, @Nullable Runnable onFailed) {
+        if (config.isAdsRemoved()) {
+            notifyFailed(onFailed);
+            return;
+        }
+
         if (!LifecycleGuard.isActivityValid(activity)) {
-            Log.d(config.getTag(), "⚠️ SDK - Invalid activity. Skipping initialization.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⚠️ SDK - Invalid activity. Skipping initialization.");
+            }
+            notifyFailed(onFailed);
             return;
         }
 
@@ -66,9 +81,14 @@ public final class SdkGate {
             return;
         }
 
-        if (onReady != null) {
+        if (onReady != null || onFailed != null) {
             synchronized (pendingReadyCallbacks) {
-                pendingReadyCallbacks.add(onReady);
+                if (onReady != null) {
+                    pendingReadyCallbacks.add(onReady);
+                }
+                if (onFailed != null) {
+                    pendingFailureCallbacks.add(onFailed);
+                }
             }
         }
 
@@ -76,22 +96,24 @@ public final class SdkGate {
     }
 
     public void markStartupStable(@NonNull Activity activity) {
-        if (!LifecycleGuard.isActivityValid(activity)) {
+        if (config.isAdsRemoved() || !LifecycleGuard.isActivityValid(activity)) {
             return;
         }
 
-        if (startupStable.compareAndSet(false, true)) {
+        if (startupStable.compareAndSet(false, true) && config.isDebug()) {
             Log.i(config.getTag(), "✅ SDK - Startup stable.");
         }
         attemptInitialization(activity);
     }
 
     public void notifyConsentResolved(@NonNull Activity activity) {
-        if (!LifecycleGuard.isActivityValid(activity)) {
+        if (config.isAdsRemoved() || !LifecycleGuard.isActivityValid(activity)) {
             return;
         }
 
-        Log.i(config.getTag(), "✅ SDK - Consent resolved. Can request ads: " + consentManager.canRequestAds());
+        if (config.isDebug()) {
+            Log.i(config.getTag(), "✅ SDK - Consent resolved. Can request ads: " + consentManager.canRequestAds());
+        }
         attemptInitialization(activity);
     }
 
@@ -100,6 +122,11 @@ public final class SdkGate {
     }
 
     private void attemptInitialization(@NonNull Activity activity) {
+        if (config.isAdsRemoved()) {
+            failAndClearPendingCallbacks();
+            return;
+        }
+
         if (!LifecycleGuard.isActivityValid(activity)) {
             return;
         }
@@ -111,25 +138,56 @@ public final class SdkGate {
 
         if (!consentManager.canRequestAds()) {
             state.set(State.WAITING_CONSENT);
-            Log.d(config.getTag(), "⏳ SDK - Waiting for consent. Requesting UMP consent flow...");
+            if (!consentDeferred.compareAndSet(false, true)) {
+                return;
+            }
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ SDK - Waiting for consent. Deferring UMP flow until after first frame...");
+            }
             final WeakReference<Activity> activityRef = new WeakReference<>(activity);
-            consentManager.gatherConsent(activity, () -> {
-                Activity currentActivity = activityRef.get();
-                if (consentManager.canRequestAds()) {
-                    if (currentActivity != null) {
-                        notifyConsentResolved(currentActivity);
-                    }
-                } else {
-                    Log.w(config.getTag(), "⚠️ SDK - Consent not granted after UMP flow.");
-                    clearPendingCallbacks();
-                }
-            });
+            AppExecutors.getInstance().mainThread().execute(() ->
+                    Looper.myQueue().addIdleHandler(() -> {
+                        if (config.isAdsRemoved()) {
+                            consentDeferred.set(false);
+                            failAndClearPendingCallbacks();
+                            return false;
+                        }
+                        Activity currentActivity = resolveValidActivity(activityRef);
+                        if (currentActivity == null) {
+                            consentDeferred.set(false);
+                            failAndClearPendingCallbacks();
+                            return false;
+                        }
+                        if (consentManager.canRequestAds()) {
+                            consentDeferred.set(false);
+                            notifyConsentResolved(currentActivity);
+                            return false;
+                        }
+                        final WeakReference<Activity> consentActivityRef = new WeakReference<>(currentActivity);
+                        consentManager.gatherConsent(currentActivity, () -> {
+                            consentDeferred.set(false);
+                            Activity validActivity = resolveValidActivity(consentActivityRef);
+                            if (consentManager.canRequestAds()) {
+                                if (validActivity != null) {
+                                    notifyConsentResolved(validActivity);
+                                } else {
+                                    failAndClearPendingCallbacks();
+                                }
+                            } else {
+                                Log.w(config.getTag(), "⚠️ SDK - Consent not granted after UMP flow.");
+                                failAndClearPendingCallbacks();
+                            }
+                        });
+                        return false;
+                    }));
             return;
         }
 
         if (!startupStable.get()) {
             state.set(State.WAITING_SAFE_WINDOW);
-            Log.d(config.getTag(), "⏳ SDK - Waiting for safe startup window.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ SDK - Waiting for safe startup window.");
+            }
             return;
         }
 
@@ -152,6 +210,12 @@ public final class SdkGate {
     }
 
     private void startInitialization() {
+        if (config.isAdsRemoved()) {
+            initScheduled.set(false);
+            failAndClearPendingCallbacks();
+            return;
+        }
+
         if (isReady()) {
             initScheduled.set(false);
             flushPendingCallbacks();
@@ -159,7 +223,9 @@ public final class SdkGate {
         }
 
         state.set(State.INITIALIZING);
-        Log.i(config.getTag(), "⏳ SDK - Initialization started (Next-Gen).");
+        if (config.isDebug()) {
+            Log.i(config.getTag(), "⏳ SDK - Initialization started (Next-Gen).");
+        }
 
         AppExecutors.getInstance().background().execute(() -> {
             try {
@@ -170,18 +236,35 @@ public final class SdkGate {
                         AppExecutors.getInstance().mainThread().execute(() -> {
                             state.set(State.READY);
                             initScheduled.set(false);
-                            Log.i(config.getTag(), "✅ SDK - Initialized successfully (Next-Gen).");
+                            if (config.isDebug()) {
+                                Log.i(config.getTag(), "✅ SDK - Initialized successfully (Next-Gen).");
+                            }
                             flushPendingCallbacks();
                         }));
             } catch (Exception e) {
                 AppExecutors.getInstance().mainThread().execute(() -> {
                     state.set(State.FAILED);
                     initScheduled.set(false);
-                    clearPendingCallbacks();
+                    failAndClearPendingCallbacks();
                     Log.e(config.getTag(), "❌ SDK - Initialization failed.", e);
                 });
             }
         });
+    }
+
+    @Nullable
+    private Activity resolveValidActivity(@NonNull WeakReference<Activity> activityRef) {
+        Activity activity = activityRef.get();
+        if (LifecycleGuard.isActivityValid(activity)) {
+            return activity;
+        }
+        if (AdsSdk.isInitialized()) {
+            Activity current = AdsSdk.getInstance().getCurrentActivity();
+            if (LifecycleGuard.isActivityValid(current)) {
+                return current;
+            }
+        }
+        return null;
     }
 
     private void flushPendingCallbacks() {
@@ -189,6 +272,7 @@ public final class SdkGate {
         synchronized (pendingReadyCallbacks) {
             callbacks = new ArrayList<>(pendingReadyCallbacks);
             pendingReadyCallbacks.clear();
+            pendingFailureCallbacks.clear();
         }
 
         for (Runnable callback : callbacks) {
@@ -196,9 +280,22 @@ public final class SdkGate {
         }
     }
 
-    private void clearPendingCallbacks() {
+    private void failAndClearPendingCallbacks() {
+        List<Runnable> failures;
         synchronized (pendingReadyCallbacks) {
+            failures = new ArrayList<>(pendingFailureCallbacks);
             pendingReadyCallbacks.clear();
+            pendingFailureCallbacks.clear();
+        }
+
+        for (Runnable failure : failures) {
+            AppExecutors.getInstance().mainThread().execute(failure);
+        }
+    }
+
+    private void notifyFailed(@Nullable Runnable onFailed) {
+        if (onFailed != null) {
+            AppExecutors.getInstance().mainThread().execute(onFailed);
         }
     }
 }

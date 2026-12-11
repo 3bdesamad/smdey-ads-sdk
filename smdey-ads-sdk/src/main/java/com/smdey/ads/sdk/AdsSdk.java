@@ -55,6 +55,7 @@ public final class AdsSdk {
         this.interstitialManager = new InterstitialManager(config, sdkGate, consentManager, fullScreenCoordinator);
         this.rewardedManager = new RewardedManager(config, sdkGate, consentManager, fullScreenCoordinator);
         this.appOpenManager = new AppOpenManager(config, sdkGate, consentManager, fullScreenCoordinator);
+        this.appOpenManager.setBannerLockCallbacks(bannerManager::onAppOpenShowing, bannerManager::onAppOpenDismissed);
         this.nativeAdManager = new NativeAdManager(config, sdkGate, consentManager);
         NetworkStateMonitor.init(appContext);
 
@@ -63,7 +64,9 @@ public final class AdsSdk {
             hookProcessLifecycle();
         }
 
-        Log.i(config.getTag(), "✅ AdsSdk - Initialized (v1.0.7 Next-Gen).");
+        if (config.isDebug()) {
+            Log.i(config.getTag(), "✅ AdsSdk - Initialized (v1.0.7 Next-Gen).");
+        }
     }
 
     public static synchronized void init(@NonNull Context context, @NonNull AdsConfig config) {
@@ -74,16 +77,17 @@ public final class AdsSdk {
     }
 
     private static void verifyRuntimeDependencies() {
+        ClassLoader classLoader = AdsSdk.class.getClassLoader();
         try {
-            Class.forName("com.google.android.libraries.ads.mobile.sdk.MobileAds");
+            Class.forName("com.google.android.libraries.ads.mobile.sdk.MobileAds", false, classLoader);
         } catch (ClassNotFoundException e) {
             throw new IllegalStateException(
                 "GMA Next-Gen SDK is missing from runtime dependencies!\n" +
-                "Please add 'implementation \"com.google.android.libraries.ads.mobile.sdk:ads-mobile-sdk:1.4.0\"' to your app's build.gradle."
+                "Please add 'implementation \"com.google.android.libraries.ads.mobile.sdk:ads-mobile-sdk:1.7.0\"' to your app's build.gradle."
             );
         }
         try {
-            Class.forName("com.google.android.ump.UserMessagingPlatform");
+            Class.forName("com.google.android.ump.UserMessagingPlatform", false, classLoader);
         } catch (ClassNotFoundException e) {
             throw new IllegalStateException(
                 "Google UMP SDK is missing from runtime dependencies!\n" +
@@ -111,6 +115,23 @@ public final class AdsSdk {
 
     public boolean isAdsRemoved() {
         return config.isAdsRemoved();
+    }
+
+    /**
+     * Immediately releases all cached ad instances (Banner, Interstitial, Rewarded, App Open)
+     * from memory and hides any currently attached banner.
+     * Call this right after persisting a "Remove Ads" / VIP purchase.
+     */
+    public void clearCachedAds() {
+        AppExecutors.getInstance().mainThread().execute(() -> {
+            bannerManager.clearCachedAd();
+            interstitialManager.clearCachedAd();
+            rewardedManager.clearCachedAd();
+            appOpenManager.clearCachedAd();
+            if (config.isDebug()) {
+                Log.i(config.getTag(), "💎 AdsSdk - All cached ads cleared from memory.");
+            }
+        });
     }
 
     @NonNull
@@ -212,6 +233,9 @@ public final class AdsSdk {
             @Override
             public void onActivityResumed(@NonNull Activity activity) {
                 currentActivityRef = new WeakReference<>(activity);
+                if (config.isAdsRemoved()) {
+                    return;
+                }
                 if (!startupStableDone && LifecycleGuard.isActivityValid(activity)) {
                     if (activity instanceof OpenAdVisibilityControl && !((OpenAdVisibilityControl) activity).canShowOpenAd()) {
                         return;
@@ -222,6 +246,9 @@ public final class AdsSdk {
                     if (alreadyHadConsent) {
                         final WeakReference<Activity> activityRef = new WeakReference<>(activity);
                         sdkGate.ensureInitialized(activity, () -> {
+                            if (config.isAdsRemoved()) {
+                                return;
+                            }
                             Activity current = activityRef.get();
                             if (current == null || !LifecycleGuard.isActivityValid(current)) {
                                 current = getCurrentActivity();
@@ -255,6 +282,8 @@ public final class AdsSdk {
             public void onActivityDestroyed(@NonNull Activity activity) {
                 bannerManager.onActivityDestroyed(activity);
                 interstitialManager.onActivityDestroyed(activity);
+                appOpenManager.onActivityDestroyed(activity);
+                rewardedManager.onActivityDestroyed(activity);
                 Activity current = getCurrentActivity();
                 if (current == activity && currentActivityRef != null) {
                     currentActivityRef.clear();

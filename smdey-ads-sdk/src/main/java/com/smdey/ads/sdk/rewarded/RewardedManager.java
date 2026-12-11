@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.util.Log;
 
+import androidx.annotation.MainThread;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
@@ -19,9 +20,12 @@ import com.smdey.ads.sdk.consent.ConsentManager;
 import com.smdey.ads.sdk.core.AppExecutors;
 import com.smdey.ads.sdk.core.FullScreenAdCoordinator;
 import com.smdey.ads.sdk.core.LifecycleGuard;
+import com.smdey.ads.sdk.core.NetworkStateMonitor;
 import com.smdey.ads.sdk.core.SdkGate;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class RewardedManager {
@@ -31,10 +35,10 @@ public final class RewardedManager {
      * Guaranteed to execute on the Android UI (Main) thread.
      */
     public interface OnLoadListener {
-        @androidx.annotation.MainThread
+        @MainThread
         void onLoaded();
 
-        @androidx.annotation.MainThread
+        @MainThread
         void onFailed();
     }
 
@@ -45,7 +49,8 @@ public final class RewardedManager {
     private final AppExecutors executors = AppExecutors.getInstance();
     private final AtomicBoolean loading = new AtomicBoolean(false);
     private final AtomicBoolean showing = new AtomicBoolean(false);
-    private RewardedAd rewardedAd;
+    private final List<OnLoadListener> pendingLoadListeners = new ArrayList<>();
+    private volatile RewardedAd rewardedAd;
 
     public RewardedManager(@NonNull AdsConfig config,
                            @NonNull SdkGate sdkGate,
@@ -62,7 +67,20 @@ public final class RewardedManager {
     }
 
     public boolean isAdReady() {
-        return rewardedAd != null;
+        return rewardedAd != null && !config.isAdsRemoved();
+    }
+
+    public void clearCachedAd() {
+        executors.mainThread().execute(() -> {
+            rewardedAd = null;
+            dispatchLoadFailed();
+        });
+    }
+
+    public void onActivityDestroyed(@NonNull Activity activity) {
+        if (config.isAdsRemoved()) {
+            rewardedAd = null;
+        }
     }
 
     public void preloadAd(@NonNull Context context) {
@@ -70,68 +88,96 @@ public final class RewardedManager {
     }
 
     public void loadAd(@NonNull Context context, @Nullable OnLoadListener listener) {
-        if (config.isAdsRemoved() || !config.isRewardedEnabled() || config.getRewardedId() == null || isAdReady()) {
-            if (listener != null) {
-                if (isAdReady()) listener.onLoaded();
-                else listener.onFailed();
+        String adUnitId = config.getRewardedId();
+        if (config.isAdsRemoved() || !config.isRewardedEnabled() || adUnitId == null || adUnitId.isEmpty()) {
+            if (config.isAdsRemoved()) {
+                rewardedAd = null;
             }
+            notifyFailed(listener);
+            return;
+        }
+
+        if (isAdReady()) {
+            notifyLoaded(listener);
+            return;
+        }
+
+        if (!NetworkStateMonitor.isOnline()) {
+            notifyFailed(listener);
             return;
         }
 
         if (consentManager != null && !consentManager.canRequestAds()) {
             Activity activity = (context instanceof Activity) ? (Activity) context : null;
-            if (activity != null) {
-                Log.i(config.getTag(), "⏳ Rewarded - Waiting for consent before loading...");
+            if (LifecycleGuard.isActivityValid(activity)) {
+                if (config.isDebug()) {
+                    Log.i(config.getTag(), "⏳ Rewarded - Waiting for consent before loading...");
+                }
                 final WeakReference<Activity> activityRef = new WeakReference<>(activity);
                 final Context appContext = context.getApplicationContext();
                 consentManager.gatherConsent(activity, () -> {
                     Activity currentActivity = activityRef.get();
                     if (consentManager.canRequestAds()) {
-                        if (currentActivity != null) {
+                        if (LifecycleGuard.isActivityValid(currentActivity)) {
                             sdkGate.notifyConsentResolved(currentActivity);
+                            loadAd(currentActivity, listener);
+                        } else {
+                            loadAd(appContext, listener);
                         }
-                        loadAd(currentActivity != null ? currentActivity : appContext, listener);
-                    } else if (listener != null) {
-                        listener.onFailed();
+                    } else {
+                        notifyFailed(listener);
                     }
                 });
                 return;
             }
-            if (listener != null) listener.onFailed();
+            notifyFailed(listener);
             return;
         }
 
         if (!sdkGate.isReady()) {
             Activity activity = (context instanceof Activity) ? (Activity) context : null;
-            if (activity != null) {
-                Log.i(config.getTag(), "⏳ Rewarded - SDK initializing. Waiting for readiness before loading...");
+            if (LifecycleGuard.isActivityValid(activity)) {
+                if (config.isDebug()) {
+                    Log.i(config.getTag(), "⏳ Rewarded - SDK initializing. Waiting for readiness before loading...");
+                }
                 final WeakReference<Activity> activityRef = new WeakReference<>(activity);
                 final Context appContext = context.getApplicationContext();
-                sdkGate.ensureInitialized(activity, () -> {
-                    Activity currentActivity = activityRef.get();
-                    loadAd(currentActivity != null ? currentActivity : appContext, listener);
-                });
+                sdkGate.ensureInitialized(
+                        activity,
+                        () -> {
+                            Activity currentActivity = activityRef.get();
+                            loadAd(LifecycleGuard.isActivityValid(currentActivity) ? currentActivity : appContext, listener);
+                        },
+                        () -> notifyFailed(listener)
+                );
                 return;
             }
-            if (listener != null) listener.onFailed();
+            notifyFailed(listener);
             return;
         }
 
+        enqueueLoadListener(listener);
         if (!loading.compareAndSet(false, true)) {
             return;
         }
 
-        AdRequest request = new AdRequest.Builder(config.getRewardedId()).build();
+        AdRequest request = new AdRequest.Builder(adUnitId).build();
         RewardedAd.load(request, new AdLoadCallback<RewardedAd>() {
             @Override
             public void onAdLoaded(@NonNull RewardedAd ad) {
                 executors.mainThread().execute(() -> {
+                    if (config.isAdsRemoved()) {
+                        rewardedAd = null;
+                        loading.set(false);
+                        dispatchLoadFailed();
+                        return;
+                    }
                     rewardedAd = ad;
                     loading.set(false);
-                    Log.i(config.getTag(), "✅ Rewarded - Loaded successfully (Next-Gen).");
-                    if (listener != null) {
-                        listener.onLoaded();
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "✅ Rewarded - Loaded successfully (Next-Gen).");
                     }
+                    dispatchLoadSuccess();
                 });
             }
 
@@ -141,16 +187,19 @@ public final class RewardedManager {
                     rewardedAd = null;
                     loading.set(false);
                     Log.w(config.getTag(), "❌ Rewarded - Failed to load: " + loadAdError.getMessage());
-                    if (listener != null) {
-                        listener.onFailed();
-                    }
+                    dispatchLoadFailed();
                 });
             }
         });
     }
 
     public void showAd(@NonNull Activity activity, @NonNull OnRewardEarnedListener rewardListener) {
-        if (!LifecycleGuard.isActivityValid(activity) || config.isAdsRemoved() || !config.isRewardedEnabled() || rewardedAd == null) {
+        if (config.isAdsRemoved()) {
+            rewardedAd = null;
+            return;
+        }
+
+        if (!LifecycleGuard.isActivityValid(activity) || !config.isRewardedEnabled() || rewardedAd == null) {
             Log.w(config.getTag(), "⚠️ Rewarded - Not ready to show.");
             return;
         }
@@ -173,7 +222,9 @@ public final class RewardedManager {
             @Override
             public void onAdShowedFullScreenContent() {
                 showing.set(true);
-                Log.i(config.getTag(), "✅ Rewarded - Ad showed.");
+                if (config.isDebug()) {
+                    Log.i(config.getTag(), "✅ Rewarded - Ad showed.");
+                }
             }
 
             @Override
@@ -181,7 +232,9 @@ public final class RewardedManager {
                 executors.mainThread().execute(() -> {
                     showing.set(false);
                     fullScreenCoordinator.releaseShowLock();
-                    Log.i(config.getTag(), "✅ Rewarded - Dismissed.");
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "✅ Rewarded - Dismissed.");
+                    }
                     loadAd(appContext, null);
                 });
             }
@@ -201,13 +254,58 @@ public final class RewardedManager {
             ad.show(activity, rewardItem -> executors.mainThread().execute(() -> {
                 int amount = rewardItem != null ? rewardItem.getAmount() : 1;
                 String type = rewardItem != null && rewardItem.getType() != null ? rewardItem.getType() : "reward";
-                Log.i(config.getTag(), "🎁 Rewarded - Reward earned: " + amount + " " + type);
+                if (config.isDebug()) {
+                    Log.i(config.getTag(), "🎁 Rewarded - Reward earned: " + amount + " " + type);
+                }
                 rewardListener.onUserEarnedReward(amount, type);
             }));
         } catch (Exception e) {
             showing.set(false);
             fullScreenCoordinator.releaseShowLock();
             Log.e(config.getTag(), "❌ Rewarded - Failed to show ad synchronously.", e);
+        }
+    }
+
+    private void enqueueLoadListener(@Nullable OnLoadListener listener) {
+        if (listener == null) {
+            return;
+        }
+        synchronized (pendingLoadListeners) {
+            pendingLoadListeners.add(listener);
+        }
+    }
+
+    private void dispatchLoadSuccess() {
+        List<OnLoadListener> listeners;
+        synchronized (pendingLoadListeners) {
+            listeners = new ArrayList<>(pendingLoadListeners);
+            pendingLoadListeners.clear();
+        }
+        for (OnLoadListener listener : listeners) {
+            listener.onLoaded();
+        }
+    }
+
+    private void dispatchLoadFailed() {
+        List<OnLoadListener> listeners;
+        synchronized (pendingLoadListeners) {
+            listeners = new ArrayList<>(pendingLoadListeners);
+            pendingLoadListeners.clear();
+        }
+        for (OnLoadListener listener : listeners) {
+            listener.onFailed();
+        }
+    }
+
+    private void notifyLoaded(@Nullable OnLoadListener listener) {
+        if (listener != null) {
+            executors.mainThread().execute(listener::onLoaded);
+        }
+    }
+
+    private void notifyFailed(@Nullable OnLoadListener listener) {
+        if (listener != null) {
+            executors.mainThread().execute(listener::onFailed);
         }
     }
 }

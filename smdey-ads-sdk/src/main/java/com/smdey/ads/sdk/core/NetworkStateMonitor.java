@@ -40,7 +40,11 @@ public final class NetworkStateMonitor {
                 } else {
                     isOnline = false;
                 }
+            } catch (Exception ignored) {
+                isOnline = true;
+            }
 
+            try {
                 cm.registerDefaultNetworkCallback(
                         new ConnectivityManager.NetworkCallback() {
 
@@ -54,23 +58,26 @@ public final class NetworkStateMonitor {
 
                             @Override
                             public void onLost(@NonNull Network network) {
-                                Network currentActive = cm.getActiveNetwork();
+                                try {
+                                    Network currentActive = cm.getActiveNetwork();
 
-                                if (currentActive == null) {
-                                    isOnline = false;
-                                    return;
+                                    if (currentActive == null) {
+                                        isOnline = false;
+                                        return;
+                                    }
+
+                                    NetworkCapabilities caps =
+                                            cm.getNetworkCapabilities(currentActive);
+
+                                    isOnline = isValidated(caps);
+                                } catch (Exception ignored) {
+                                    // Preserve last known state if ConnectivityManager IPC fails
                                 }
-
-                                NetworkCapabilities caps =
-                                        cm.getNetworkCapabilities(currentActive);
-
-                                isOnline = isValidated(caps);
                             }
                         }
                 );
-
             } catch (Exception ignored) {
-                isOnline = false;
+                // Keep initial validated state (or true) instead of permanently locking offline
             }
         });
     }

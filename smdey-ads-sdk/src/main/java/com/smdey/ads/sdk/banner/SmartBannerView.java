@@ -3,6 +3,7 @@ package com.smdey.ads.sdk.banner;
 import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.Drawable;
 import android.os.Handler;
@@ -17,6 +18,7 @@ import androidx.annotation.Nullable;
 import androidx.lifecycle.DefaultLifecycleObserver;
 import androidx.lifecycle.LifecycleOwner;
 
+import com.smdey.ads.sdk.AdsConfig;
 import com.smdey.ads.sdk.AdsSdk;
 import com.smdey.ads.sdk.core.LifecycleGuard;
 import com.smdey.ads.sdk.core.NetworkStateMonitor;
@@ -29,7 +31,9 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
     private LinearLayout adContainer;
     private ShimmerSkeletonView shimmerSkeletonView;
     private BannerManager bannerManager;
+    private int defaultHeightPx;
     private boolean appOpenBridgeActive;
+    private boolean lifecycleBound;
     private static boolean initialColdStartDone = false;
 
     private final BannerManager.HostCallback hostCallback = new BannerManager.HostCallback() {
@@ -37,6 +41,10 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
         public void onBannerLoaded() {
             if (appOpenBridgeActive || (bannerManager != null && bannerManager.isAppOpenLocked())) {
                 return;
+            }
+            Activity activity = getActivity(getContext());
+            if (activity != null) {
+                applyDynamicHeight(activity);
             }
             showBanner();
         }
@@ -79,7 +87,7 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
     private void init(@NonNull Context context) {
         setBackgroundColor(Color.TRANSPARENT);
 
-        int defaultHeightPx = dpToPx(context, 60);
+        defaultHeightPx = dpToPx(context, 60);
 
         // 1. Built-in Native Shimmer Skeleton View (Zero 3rd party dependencies, flat hierarchy)
         shimmerSkeletonView = new ShimmerSkeletonView(context);
@@ -96,10 +104,7 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
         }
 
         // 3. Bind lifecycle
-        Activity activity = getActivity(context);
-        if (activity instanceof LifecycleOwner) {
-            ((LifecycleOwner) activity).getLifecycle().addObserver(this);
-        }
+        bindLifecycle(context);
 
         if (AdsSdk.isInitialized()) {
             bannerManager = AdsSdk.getInstance().banner();
@@ -125,6 +130,28 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
         }
     }
 
+    private void bindLifecycle(@NonNull Context context) {
+        if (lifecycleBound) {
+            return;
+        }
+        Activity activity = getActivity(context);
+        if (activity instanceof LifecycleOwner) {
+            ((LifecycleOwner) activity).getLifecycle().addObserver(this);
+            lifecycleBound = true;
+        }
+    }
+
+    private void unbindLifecycle(@NonNull Context context) {
+        if (!lifecycleBound) {
+            return;
+        }
+        Activity activity = getActivity(context);
+        if (activity instanceof LifecycleOwner) {
+            ((LifecycleOwner) activity).getLifecycle().removeObserver(this);
+        }
+        lifecycleBound = false;
+    }
+
     public void setSkeletonDrawable(@NonNull Drawable drawable) {
         if (shimmerSkeletonView != null) {
             shimmerSkeletonView.setCustomDrawable(drawable);
@@ -134,17 +161,37 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        if (isInEditMode()) {
+            return;
+        }
+        bindLifecycle(getContext());
         if (isAdsRemovedOrDisabled()) {
             hideAll();
             return;
         }
         Activity activity = getActivity(getContext());
         if (activity != null) {
-            applyDynamicHeight(activity);
+            applyDynamicHeightIfSdkReady(activity);
         }
         if (shimmerSkeletonView != null && shimmerSkeletonView.getVisibility() == VISIBLE) {
             shimmerSkeletonView.startShimmer();
         }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        if (isInEditMode()) {
+            return;
+        }
+        mainHandler.removeCallbacksAndMessages(null);
+        if (shimmerSkeletonView != null) {
+            shimmerSkeletonView.stopShimmer();
+        }
+        if (bannerManager != null) {
+            bannerManager.detachHost(adContainer);
+        }
+        unbindLifecycle(getContext());
     }
 
     @Override
@@ -175,12 +222,13 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
 
         if (bannerManager.isAppOpenLocked()) {
             appOpenBridgeActive = true;
-            hideAll();
+            showHiddenBridge();
             return;
         }
 
         appOpenBridgeActive = false;
-        applyDynamicHeight(activity);
+        mainHandler.removeCallbacksAndMessages(APP_OPEN_BRIDGE_TOKEN);
+        applyDynamicHeightIfSdkReady(activity);
 
         if (bannerManager.isBannerLoaded()) {
             attachOrLoadNow();
@@ -209,6 +257,7 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
     @Override
     public void onDestroy(@NonNull LifecycleOwner owner) {
         owner.getLifecycle().removeObserver(this);
+        lifecycleBound = false;
         mainHandler.removeCallbacksAndMessages(null);
         if (bannerManager != null) {
             bannerManager.detachHost(adContainer);
@@ -295,7 +344,17 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
             return;
         }
 
+        applyDynamicHeightIfSdkReady(currentActivity);
         bannerManager.attachOrLoad(currentActivity, adContainer, hostCallback);
+    }
+
+    private void applyDynamicHeightIfSdkReady(@NonNull Activity activity) {
+        if (bannerManager == null) {
+            return;
+        }
+        if (bannerManager.isBannerLoaded() || (AdsSdk.isInitialized() && AdsSdk.getInstance().sdk().isReady())) {
+            applyDynamicHeight(activity);
+        }
     }
 
     private void applyDynamicHeight(@NonNull Activity activity) {
@@ -326,20 +385,19 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int heightMode = MeasureSpec.getMode(heightMeasureSpec);
-        int defaultHeight = dpToPx(getContext(), 60);
 
         if (heightMode == MeasureSpec.AT_MOST || heightMode == MeasureSpec.UNSPECIFIED || isInEditMode()) {
-            heightMeasureSpec = MeasureSpec.makeMeasureSpec(defaultHeight, MeasureSpec.EXACTLY);
+            heightMeasureSpec = MeasureSpec.makeMeasureSpec(defaultHeightPx, MeasureSpec.EXACTLY);
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
     }
 
     @Override
-    protected void onConfigurationChanged(android.content.res.Configuration newConfig) {
+    protected void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         Activity activity = getActivity(getContext());
         if (activity != null) {
-            applyDynamicHeight(activity);
+            applyDynamicHeightIfSdkReady(activity);
         }
     }
 
@@ -395,7 +453,7 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
         if (!AdsSdk.isInitialized()) {
             return false;
         }
-        com.smdey.ads.sdk.AdsConfig cfg = AdsSdk.getInstance().getConfig();
+        AdsConfig cfg = AdsSdk.getInstance().getConfig();
         return cfg.isAdsRemoved() || !cfg.isBannerEnabled() || cfg.getBannerId() == null || cfg.getBannerId().isEmpty();
     }
 

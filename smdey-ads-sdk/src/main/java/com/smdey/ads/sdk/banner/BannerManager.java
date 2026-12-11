@@ -2,6 +2,7 @@ package com.smdey.ads.sdk.banner;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.MutableContextWrapper;
 import android.content.res.Resources;
 import android.graphics.Color;
@@ -82,21 +83,23 @@ public final class BannerManager {
     }
 
     public boolean isBannerLoaded() {
-        return sharedAdView != null && bannerLoaded;
+        return sharedAdView != null && bannerLoaded && !config.isAdsRemoved();
     }
 
     public void onAppOpenShowing() {
-        appOpenLocked.set(true);
-        Log.i(config.getTag(), "✅ Banner - Hidden while App Open is showing.");
+        if (appOpenLocked.compareAndSet(false, true) && config.isDebug()) {
+            Log.i(config.getTag(), "✅ Banner - Hidden while App Open is showing.");
+        }
     }
 
     public void onAppOpenDismissed() {
-        appOpenLocked.set(false);
-        Log.i(config.getTag(), "⏳ Banner - Restored after App Open.");
+        if (appOpenLocked.compareAndSet(true, false) && config.isDebug()) {
+            Log.i(config.getTag(), "⏳ Banner - Restored after App Open.");
+        }
     }
 
     public boolean isCooldownActive(@NonNull Activity activity) {
-        if (activity.hashCode() != lastRequestActivityHash) {
+        if (lastRequestTimestamp == 0L || activity.hashCode() != lastRequestActivityHash) {
             return false;
         }
         return SystemClock.elapsedRealtime() - lastRequestTimestamp < config.getBannerRetryCooldownMs();
@@ -133,6 +136,7 @@ public final class BannerManager {
         currentCallbackRef = new WeakReference<>(callback);
 
         if (config.isAdsRemoved()) {
+            releaseBanner();
             callback.onBannerHidden();
             return;
         }
@@ -145,7 +149,9 @@ public final class BannerManager {
         if (isBannerLoaded()) {
             attachToContainer(container);
             callback.onBannerLoaded();
-            Log.d(config.getTag(), "✅ Banner - Attached to " + activity.getClass().getSimpleName() + ".");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "✅ Banner - Attached to " + activity.getClass().getSimpleName() + ".");
+            }
             return;
         }
 
@@ -176,14 +182,30 @@ public final class BannerManager {
         if (!sdkGate.isReady()) {
             callback.onBannerPending();
             final WeakReference<Activity> activityRef = new WeakReference<>(activity);
-            sdkGate.ensureInitialized(activity, () -> {
-                Activity currentActivity = activityRef.get();
-                ViewGroup currentContainer = currentContainerRef != null ? currentContainerRef.get() : null;
-                HostCallback currentCallback = getCurrentCallback();
-                if (LifecycleGuard.isActivityValid(currentActivity) && currentContainer != null && currentCallback != null) {
-                    attachOrLoad(currentActivity, currentContainer, currentCallback);
-                }
-            });
+            sdkGate.ensureInitialized(
+                    activity,
+                    () -> {
+                        Activity currentActivity = activityRef.get();
+                        ViewGroup currentContainer = currentContainerRef != null ? currentContainerRef.get() : null;
+                        HostCallback currentCallback = getCurrentCallback();
+                        if (LifecycleGuard.isActivityValid(currentActivity) && currentContainer != null && currentCallback != null) {
+                            attachOrLoad(currentActivity, currentContainer, currentCallback);
+                        }
+                    },
+                    () -> {
+                        HostCallback currentCallback = getCurrentCallback();
+                        if (currentCallback != null) {
+                            currentCallback.onBannerHidden();
+                        }
+                    }
+            );
+            return;
+        }
+
+        if (loading.get()) {
+            if (sharedAdView != null) {
+                attachToContainer(container);
+            }
             return;
         }
 
@@ -199,13 +221,14 @@ public final class BannerManager {
             return;
         }
 
-        lastRequestActivityHash = activity.hashCode();
-        lastRequestTimestamp = SystemClock.elapsedRealtime();
+        final int requestActivityHash = activity.hashCode();
         createAdViewIfNeeded(activity);
         attachToContainer(container);
 
         final String activityName = activity.getClass().getSimpleName();
-        Log.i(config.getTag(), "⏳ Banner - Loading on " + activityName + "...");
+        if (config.isDebug()) {
+            Log.i(config.getTag(), "⏳ Banner - Loading on " + activityName + "...");
+        }
         BannerAdRequest request = new BannerAdRequest.Builder(
                 config.getBannerId(),
                 getBannerAdSize(activity)
@@ -214,22 +237,35 @@ public final class BannerManager {
         sharedAdView.loadAd(request, new AdLoadCallback<BannerAd>() {
             @Override
             public void onAdLoaded(@NonNull BannerAd bannerAd) {
-                bannerAd.setAdEventCallback(new BannerAdEventCallback() {
-                    @Override
-                    public void onAdImpression() {
-                        Log.d(config.getTag(), "✅ Banner - Impression recorded on " + activityName + ".");
-                    }
-                });
+                if (config.isDebug()) {
+                    bannerAd.setAdEventCallback(new BannerAdEventCallback() {
+                        @Override
+                        public void onAdImpression() {
+                            Log.d(config.getTag(), "✅ Banner - Impression recorded on " + activityName + ".");
+                        }
+                    });
+                }
 
                 executors.mainThread().execute(() -> {
-                    bannerLoaded = true;
                     loading.set(false);
+                    if (config.isAdsRemoved()) {
+                        releaseBanner();
+                        HostCallback host = getCurrentCallback();
+                        if (host != null) {
+                            host.onBannerHidden();
+                        }
+                        return;
+                    }
+                    bannerLoaded = true;
+                    lastRequestTimestamp = 0L;
                     attachToCurrentContainer();
                     HostCallback host = getCurrentCallback();
                     if (host != null) {
                         host.onBannerLoaded();
                     }
-                    Log.i(config.getTag(), "✅ Banner - Loaded successfully on " + activityName + " (Next-Gen).");
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "✅ Banner - Loaded successfully on " + activityName + " (Next-Gen).");
+                    }
                 });
             }
 
@@ -238,6 +274,8 @@ public final class BannerManager {
                 executors.mainThread().execute(() -> {
                     bannerLoaded = false;
                     loading.set(false);
+                    lastRequestActivityHash = requestActivityHash;
+                    lastRequestTimestamp = SystemClock.elapsedRealtime();
                     HostCallback host = getCurrentCallback();
                     if (host != null) {
                         host.onBannerFailed();
@@ -337,16 +375,53 @@ public final class BannerManager {
             contextWrapper.setBaseContext(activity.getApplicationContext());
         }
         ViewGroup container = currentContainerRef != null ? currentContainerRef.get() : null;
-        if (container != null && container.getContext() == activity) {
+        if (container != null && unwrapActivity(container.getContext()) == activity) {
             detachHost(container);
         }
     }
 
+    public void clearCachedAd() {
+        executors.mainThread().execute(() -> {
+            releaseBanner();
+            HostCallback host = getCurrentCallback();
+            if (host != null) {
+                host.onBannerHidden();
+            }
+        });
+    }
+
+    private void releaseBanner() {
+        bannerLoaded = false;
+        loading.set(false);
+        if (sharedAdView != null) {
+            if (sharedAdView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) sharedAdView.getParent()).removeView(sharedAdView);
+            }
+            sharedAdView = null;
+        }
+        contextWrapper = null;
+    }
+
     private void attachToCurrentContainer() {
         ViewGroup container = currentContainerRef != null ? currentContainerRef.get() : null;
-        if (container != null) {
-            attachToContainer(container);
+        if (container != null && container.isAttachedToWindow()) {
+            Activity hostActivity = unwrapActivity(container.getContext());
+            if (LifecycleGuard.isActivityValid(hostActivity)) {
+                updateContext(hostActivity);
+                attachToContainer(container);
+            }
         }
+    }
+
+    @Nullable
+    private static Activity unwrapActivity(@Nullable Context context) {
+        while (context instanceof ContextWrapper) {
+            if (context instanceof Activity) {
+                return (Activity) context;
+            }
+            context = ((ContextWrapper) context).getBaseContext();
+        }
+        return null;
     }
 
     private void attachToContainer(@NonNull ViewGroup container) {

@@ -22,6 +22,7 @@ import com.smdey.ads.sdk.consent.ConsentManager;
 import com.smdey.ads.sdk.core.AppExecutors;
 import com.smdey.ads.sdk.core.FullScreenAdCoordinator;
 import com.smdey.ads.sdk.core.LifecycleGuard;
+import com.smdey.ads.sdk.core.NetworkStateMonitor;
 import com.smdey.ads.sdk.core.SdkGate;
 
 import java.lang.ref.WeakReference;
@@ -36,8 +37,9 @@ public final class InterstitialManager {
     private final AppExecutors executors = AppExecutors.getInstance();
     private final AtomicBoolean loading = new AtomicBoolean(false);
     private final AtomicBoolean showing = new AtomicBoolean(false);
+    private final AtomicBoolean ownsFullScreenLock = new AtomicBoolean(false);
     private int clickCount = 0;
-    private InterstitialAd interstitialAd;
+    private volatile InterstitialAd interstitialAd;
     private Dialog loadingDialog;
     private Runnable loadingTimeoutRunnable;
     private PendingShowRequest pendingShowRequest;
@@ -77,7 +79,11 @@ public final class InterstitialManager {
     }
 
     public void preloadAd(@NonNull Context context) {
-        if (config.isAdsRemoved() || !config.isInterstitialEnabled() || isAdReady() || loading.get()) {
+        if (config.isAdsRemoved()) {
+            interstitialAd = null;
+            return;
+        }
+        if (!config.isInterstitialEnabled() || isAdReady() || loading.get() || !NetworkStateMonitor.isOnline()) {
             return;
         }
         if (!consentManager.canRequestAds() || !sdkGate.isReady()) {
@@ -88,6 +94,7 @@ public final class InterstitialManager {
 
     public void showAdWithLoadingOverlay(@NonNull Activity activity, @Nullable AdsCallback callback) {
         if (config.isAdsRemoved()) {
+            interstitialAd = null;
             complete(callback);
             return;
         }
@@ -106,6 +113,9 @@ public final class InterstitialManager {
 
     public void showAdWithLoadingOverlayByClick(@NonNull Activity activity, int clickInterval, @Nullable AdsCallback callback) {
         if (config.isAdsRemoved() || !config.isInterstitialEnabled()) {
+            if (config.isAdsRemoved()) {
+                interstitialAd = null;
+            }
             complete(callback);
             return;
         }
@@ -115,18 +125,24 @@ public final class InterstitialManager {
         int preloadThreshold = Math.max(1, targetInterval <= 3 ? targetInterval - 1 : targetInterval - 2);
 
         if (clickCount >= targetInterval) {
-            Log.i(config.getTag(), "🎯 Interstitial - Target reached (" + clickCount + "/" + targetInterval + " clicks). Showing ad with loading overlay...");
+            if (config.isDebug()) {
+                Log.i(config.getTag(), "🎯 Interstitial - Target reached (" + clickCount + "/" + targetInterval + " clicks). Showing ad with loading overlay...");
+            }
             clickCount = 0;
             showWithLoadingOverlay(activity, callback, null);
         } else {
             if (clickCount >= preloadThreshold) {
                 if (isAdReady()) {
-                    Log.d(config.getTag(), "ℹ️ Interstitial - Click " + clickCount + "/" + targetInterval + ". Preloaded ad already ready in RAM.");
+                    if (config.isDebug()) {
+                        Log.d(config.getTag(), "ℹ️ Interstitial - Click " + clickCount + "/" + targetInterval + ". Preloaded ad already ready in RAM.");
+                    }
                 } else {
-                    Log.i(config.getTag(), "⏳ Interstitial - Click " + clickCount + "/" + targetInterval + " reached threshold (" + preloadThreshold + "). Starting smart preload...");
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "⏳ Interstitial - Click " + clickCount + "/" + targetInterval + " reached threshold (" + preloadThreshold + "). Starting smart preload...");
+                    }
                     preloadAd(activity);
                 }
-            } else {
+            } else if (config.isDebug()) {
                 Log.d(config.getTag(), "ℹ️ Interstitial - Click " + clickCount + "/" + targetInterval + " (below threshold " + preloadThreshold + "). Preload skipped.");
             }
             complete(callback);
@@ -143,6 +159,9 @@ public final class InterstitialManager {
 
     public void navigationClickAd(@NonNull Activity activity, @NonNull NavigationCallback navigationCallback) {
         if (config.isAdsRemoved() || !config.isInterstitialEnabled()) {
+            if (config.isAdsRemoved()) {
+                interstitialAd = null;
+            }
             navigate(navigationCallback);
             return;
         }
@@ -152,22 +171,37 @@ public final class InterstitialManager {
         int preloadThreshold = Math.max(1, targetInterval <= 3 ? targetInterval - 1 : targetInterval - 2);
 
         if (clickCount >= targetInterval) {
-            Log.i(config.getTag(), "🎯 Interstitial - Navigation target reached (" + clickCount + "/" + targetInterval + " clicks). Showing ad...");
+            if (config.isDebug()) {
+                Log.i(config.getTag(), "🎯 Interstitial - Navigation target reached (" + clickCount + "/" + targetInterval + " clicks). Showing ad...");
+            }
             clickCount = 0;
             showWithLoadingOverlay(activity, null, navigationCallback);
         } else {
             if (clickCount >= preloadThreshold) {
                 if (isAdReady()) {
-                    Log.d(config.getTag(), "ℹ️ Interstitial - Click " + clickCount + "/" + targetInterval + ". Preloaded ad already ready in RAM.");
+                    if (config.isDebug()) {
+                        Log.d(config.getTag(), "ℹ️ Interstitial - Click " + clickCount + "/" + targetInterval + ". Preloaded ad already ready in RAM.");
+                    }
                 } else {
-                    Log.i(config.getTag(), "⏳ Interstitial - Click " + clickCount + "/" + targetInterval + " reached threshold (" + preloadThreshold + "). Starting smart preload...");
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "⏳ Interstitial - Click " + clickCount + "/" + targetInterval + " reached threshold (" + preloadThreshold + "). Starting smart preload...");
+                    }
                     preloadAd(activity);
                 }
-            } else {
+            } else if (config.isDebug()) {
                 Log.d(config.getTag(), "ℹ️ Interstitial - Click " + clickCount + "/" + targetInterval + " (below threshold " + preloadThreshold + "). Preload skipped.");
             }
             navigate(navigationCallback);
         }
+    }
+
+    public void clearCachedAd() {
+        executors.mainThread().execute(() -> {
+            interstitialAd = null;
+            if (!showing.get() && pendingShowRequest != null) {
+                failPendingRequest();
+            }
+        });
     }
 
     public void onActivityDestroyed(@NonNull Activity activity) {
@@ -175,20 +209,42 @@ public final class InterstitialManager {
             pendingShowRequest = null;
             cancelOverlayTimeout();
             dismissLoadingDialog();
-            fullScreenCoordinator.releaseShowLock();
+            if (!showing.get() && ownsFullScreenLock.compareAndSet(true, false)) {
+                fullScreenCoordinator.releaseShowLock();
+            }
         }
     }
 
     private void showWithLoadingOverlay(@NonNull Activity activity,
                                         @Nullable AdsCallback continuationCallback,
                                         @Nullable NavigationCallback navigationCallback) {
-        if (!LifecycleGuard.isActivityValid(activity) || !config.isInterstitialEnabled() || config.isAdsRemoved()) {
+        if (config.isAdsRemoved()) {
+            interstitialAd = null;
+            complete(continuationCallback);
+            navigate(navigationCallback);
+            return;
+        }
+
+        if (!LifecycleGuard.isActivityValid(activity) || !config.isInterstitialEnabled()) {
+            complete(continuationCallback);
+            navigate(navigationCallback);
+            return;
+        }
+
+        String adUnitId = config.getInterstitialId();
+        if (adUnitId == null || adUnitId.isEmpty()) {
             complete(continuationCallback);
             navigate(navigationCallback);
             return;
         }
 
         if (!consentManager.canRequestAds() || !sdkGate.isReady()) {
+            complete(continuationCallback);
+            navigate(navigationCallback);
+            return;
+        }
+
+        if (interstitialAd == null && !NetworkStateMonitor.isOnline()) {
             complete(continuationCallback);
             navigate(navigationCallback);
             return;
@@ -205,27 +261,33 @@ public final class InterstitialManager {
             navigate(navigationCallback);
             return;
         }
+        ownsFullScreenLock.set(true);
 
         pendingShowRequest = new PendingShowRequest(activity, continuationCallback, navigationCallback);
-        showLoadingDialog(activity);
-        scheduleOverlayTimeout();
 
         if (interstitialAd != null) {
             executors.mainThread().execute(this::maybeShowPendingAd);
             return;
         }
 
+        showLoadingDialog(activity);
+        scheduleOverlayTimeout();
         requestLoad(activity, false);
     }
 
     private void requestLoad(@NonNull Context context, boolean allowWithoutPendingRequest) {
-        if (config.isAdsRemoved() || config.getInterstitialId() == null) {
-            failPendingRequest();
+        String adUnitId = config.getInterstitialId();
+        if (config.isAdsRemoved() || adUnitId == null || adUnitId.isEmpty() || !NetworkStateMonitor.isOnline()) {
+            if (pendingShowRequest != null) {
+                failPendingRequest();
+            }
             return;
         }
 
         if (!consentManager.canRequestAds() || !sdkGate.isReady()) {
-            failPendingRequest();
+            if (pendingShowRequest != null) {
+                failPendingRequest();
+            }
             return;
         }
 
@@ -237,15 +299,26 @@ public final class InterstitialManager {
             return;
         }
 
-        Log.i(config.getTag(), "⏳ Interstitial - Loading ad request (Next-Gen)...");
-        AdRequest request = new AdRequest.Builder(config.getInterstitialId()).build();
+        if (config.isDebug()) {
+            Log.i(config.getTag(), "⏳ Interstitial - Loading ad request (Next-Gen)...");
+        }
+        AdRequest request = new AdRequest.Builder(adUnitId).build();
         InterstitialAd.load(request, new AdLoadCallback<InterstitialAd>() {
             @Override
             public void onAdLoaded(@NonNull InterstitialAd ad) {
                 executors.mainThread().execute(() -> {
-                    interstitialAd = ad;
                     loading.set(false);
-                    Log.i(config.getTag(), "✅ Interstitial - Loaded and cached in RAM (Next-Gen).");
+                    if (config.isAdsRemoved()) {
+                        interstitialAd = null;
+                        if (pendingShowRequest != null) {
+                            failPendingRequest();
+                        }
+                        return;
+                    }
+                    interstitialAd = ad;
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "✅ Interstitial - Loaded and cached in RAM (Next-Gen).");
+                    }
                     maybeShowPendingAd();
                 });
             }
@@ -256,7 +329,9 @@ public final class InterstitialManager {
                     interstitialAd = null;
                     loading.set(false);
                     Log.w(config.getTag(), "❌ Interstitial - Load failed: " + loadAdError.getMessage());
-                    failPendingRequest();
+                    if (pendingShowRequest != null) {
+                        failPendingRequest();
+                    }
                 });
             }
         });
@@ -288,14 +363,18 @@ public final class InterstitialManager {
             @Override
             public void onAdShowedFullScreenContent() {
                 showing.set(true);
-                Log.i(config.getTag(), "✅ Interstitial - Showed.");
+                if (config.isDebug()) {
+                    Log.i(config.getTag(), "✅ Interstitial - Showed.");
+                }
             }
 
             @Override
             public void onAdDismissedFullScreenContent() {
                 executors.mainThread().execute(() -> {
                     showing.set(false);
-                    Log.i(config.getTag(), "✅ Interstitial - Dismissed.");
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "✅ Interstitial - Dismissed.");
+                    }
                     finishPendingRequest();
                 });
             }
@@ -375,7 +454,9 @@ public final class InterstitialManager {
         pendingShowRequest = null;
         cancelOverlayTimeout();
         dismissLoadingDialog();
-        fullScreenCoordinator.releaseShowLock();
+        if (ownsFullScreenLock.compareAndSet(true, false)) {
+            fullScreenCoordinator.releaseShowLock();
+        }
 
         if (request != null) {
             complete(request.continuationCallback);

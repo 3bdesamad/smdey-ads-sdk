@@ -23,6 +23,7 @@ import com.smdey.ads.sdk.consent.ConsentManager;
 import com.smdey.ads.sdk.core.AppExecutors;
 import com.smdey.ads.sdk.core.FullScreenAdCoordinator;
 import com.smdey.ads.sdk.core.LifecycleGuard;
+import com.smdey.ads.sdk.core.NetworkStateMonitor;
 import com.smdey.ads.sdk.core.SdkGate;
 
 import java.lang.ref.WeakReference;
@@ -47,6 +48,12 @@ public final class AppOpenManager {
     private volatile long lastShowTimestamp = 0;
     private volatile boolean hasEnteredBackground = false;
     private WeakReference<OpenAdVisibilityControl> visibilityControlRef;
+    private Runnable onAppOpenShowingHook;
+    private Runnable onAppOpenDismissedHook;
+    private WeakReference<Activity> waitingActivityRef;
+    private WeakReference<View> waitingDecorViewRef;
+    private ViewTreeObserver.OnWindowFocusChangeListener activeFocusListener;
+    private Runnable activeFocusTimeout;
 
     public AppOpenManager(@NonNull AdsConfig config,
                           @NonNull SdkGate sdkGate,
@@ -56,6 +63,11 @@ public final class AppOpenManager {
         this.sdkGate = sdkGate;
         this.consentManager = consentManager;
         this.fullScreenCoordinator = fullScreenCoordinator;
+    }
+
+    public void setBannerLockCallbacks(@Nullable Runnable onShowing, @Nullable Runnable onDismissed) {
+        this.onAppOpenShowingHook = onShowing;
+        this.onAppOpenDismissedHook = onDismissed;
     }
 
     public boolean isAdAvailable() {
@@ -83,53 +95,77 @@ public final class AppOpenManager {
         this.visibilityControlRef = control != null ? new WeakReference<>(control) : null;
     }
 
+    public void clearCachedAd() {
+        executors.mainThread().execute(() -> {
+            appOpenAd = null;
+            lastLoadTimestamp = 0L;
+            clearFocusWait();
+        });
+    }
+
+    public void onActivityDestroyed(@NonNull Activity activity) {
+        Activity waiting = waitingActivityRef != null ? waitingActivityRef.get() : null;
+        if (waiting == activity) {
+            clearFocusWait();
+        }
+    }
+
     public void scheduleFirstPreloadIfAllowed(@NonNull Activity activity) {
         if (!LifecycleGuard.isActivityValid(activity)) {
-            Log.d(config.getTag(), "⚠️ App Open - Invalid activity. Skipping preload.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⚠️ App Open - Invalid activity. Skipping preload.");
+            }
             return;
         }
 
         if (config.isAdsRemoved()) {
-            Log.d(config.getTag(), "⚠️ App Open - Ads removed. Skipping preload.");
+            appOpenAd = null;
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⚠️ App Open - Ads removed. Skipping preload.");
+            }
             return;
         }
 
         if (!config.isAppOpenEnabled() || config.getAppOpenId() == null || config.getAppOpenId().isEmpty()) {
-            Log.d(config.getTag(), "⚠️ App Open - Feature disabled or ad unit missing. Skipping preload.");
-            return;
-        }
-
-        final WeakReference<Activity> activityRef = new WeakReference<>(activity);
-        if (!consentManager.canRequestAds()) {
-            Log.d(config.getTag(), "⏳ App Open - Consent not ready. Waiting before preload.");
-            consentManager.gatherConsent(activity, () -> {
-                Activity currentActivity = activityRef.get();
-                if (consentManager.canRequestAds() && currentActivity != null) {
-                    scheduleFirstPreloadIfAllowed(currentActivity);
-                }
-            });
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⚠️ App Open - Feature disabled or ad unit missing. Skipping preload.");
+            }
             return;
         }
 
         if (!sdkGate.isReady()) {
-            Log.d(config.getTag(), "⏳ App Open - SDK not ready. Waiting before preload.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - SDK not ready. Waiting before preload.");
+            }
+            final WeakReference<Activity> activityRef = new WeakReference<>(activity);
             sdkGate.ensureInitialized(activity, () -> {
                 Activity currentActivity = activityRef.get();
-                if (currentActivity != null) {
+                if (LifecycleGuard.isActivityValid(currentActivity)) {
                     scheduleFirstPreloadIfAllowed(currentActivity);
                 }
             });
             return;
         }
 
+        if (!consentManager.canRequestAds()) {
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Consent not ready. Skipping preload.");
+            }
+            return;
+        }
+
         if (!preloadScheduled.compareAndSet(false, true)) {
-            Log.d(config.getTag(), "⏳ App Open - Preload is already scheduled.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Preload is already scheduled.");
+            }
             return;
         }
 
         final Context appContext = activity.getApplicationContext();
         long delay = config.getAppOpenPreloadDelayMs();
-        Log.i(config.getTag(), "⏳ App Open - Preload scheduled in " + delay + " ms.");
+        if (config.isDebug()) {
+            Log.i(config.getTag(), "⏳ App Open - Preload scheduled in " + delay + " ms.");
+        }
         executors.mainThread().postDelayed(() -> {
             preloadScheduled.set(false);
             requestPreload(appContext);
@@ -141,40 +177,66 @@ public final class AppOpenManager {
     }
 
     public void preloadAd(@NonNull Context context) {
-        if (config.isAdsRemoved() || !config.isAppOpenEnabled() || config.getAppOpenId() == null || config.getAppOpenId().isEmpty()) {
+        if (config.isAdsRemoved()) {
+            appOpenAd = null;
+            return;
+        }
+
+        if (!config.isAppOpenEnabled() || config.getAppOpenId() == null || config.getAppOpenId().isEmpty()) {
+            return;
+        }
+
+        if (!NetworkStateMonitor.isOnline()) {
             return;
         }
 
         if (!consentManager.canRequestAds()) {
-            Log.d(config.getTag(), "⏳ App Open - Consent not ready. Skipping preload.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Consent not ready. Skipping preload.");
+            }
             return;
         }
 
         if (!sdkGate.isReady()) {
-            Log.d(config.getTag(), "⏳ App Open - SDK not ready. Skipping preload.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - SDK not ready. Skipping preload.");
+            }
             return;
         }
 
         if (isAdAvailable()) {
-            Log.d(config.getTag(), "✅ App Open - Cached ad already available.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "✅ App Open - Cached ad already available.");
+            }
             return;
         }
 
         if (!loading.compareAndSet(false, true)) {
-            Log.d(config.getTag(), "⏳ App Open - Load already in progress.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Load already in progress.");
+            }
             return;
         }
 
-        Log.i(config.getTag(), "⏳ App Open - Loading ad...");
+        if (config.isDebug()) {
+            Log.i(config.getTag(), "⏳ App Open - Loading ad...");
+        }
         AdRequest request = new AdRequest.Builder(config.getAppOpenId()).build();
         AppOpenAd.load(request, new AdLoadCallback<AppOpenAd>() {
             @Override
             public void onAdLoaded(@NonNull AppOpenAd ad) {
                 executors.mainThread().execute(() -> {
+                    if (config.isAdsRemoved()) {
+                        appOpenAd = null;
+                        loading.set(false);
+                        return;
+                    }
                     appOpenAd = ad;
                     lastLoadTimestamp = SystemClock.elapsedRealtime();
                     loading.set(false);
-                    Log.i(config.getTag(), "✅ App Open - Ad loaded successfully (Next-Gen).");
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "✅ App Open - Ad loaded successfully (Next-Gen).");
+                    }
                 });
             }
 
@@ -193,103 +255,120 @@ public final class AppOpenManager {
     }
 
     public void showIfAvailable(@NonNull Activity activity) {
-        if (!LifecycleGuard.isActivityValid(activity) || config.isAdsRemoved() || !config.isAppOpenEnabled()) {
+        if (config.isAdsRemoved()) {
+            appOpenAd = null;
+            return;
+        }
+
+        if (!LifecycleGuard.isActivityValid(activity) || !config.isAppOpenEnabled()) {
             return;
         }
 
         if (!sdkGate.isReady()) {
-            Log.d(config.getTag(), "⏳ App Open - SDK not ready. Skipping show.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - SDK not ready. Skipping show.");
+            }
             return;
         }
 
         if (!consentManager.canRequestAds()) {
-            Log.d(config.getTag(), "⚠️ App Open - Consent not ready. Skipping show.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⚠️ App Open - Consent not ready. Skipping show.");
+            }
             return;
         }
 
         if (showing.get() || fullScreenCoordinator.isFullScreenShowing()) {
-            Log.d(config.getTag(), "⏳ App Open - Another full-screen ad is already showing. Suppressing.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Another full-screen ad is already showing. Suppressing.");
+            }
             return;
         }
 
         if (isCooldownActive()) {
-            long remaining = getRemainingCooldownMs();
-            long seconds = (remaining + 999L) / 1000L;
-            Log.d(config.getTag(), "⏳ App Open - Cooldown active: " + remaining + " ms (~" + seconds + "s left). Skipping show.");
+            if (config.isDebug()) {
+                long remaining = getRemainingCooldownMs();
+                long seconds = (remaining + 999L) / 1000L;
+                Log.d(config.getTag(), "⏳ App Open - Cooldown active: " + remaining + " ms (~" + seconds + "s left). Skipping show.");
+            }
             return;
         }
 
         if (config.isActivityExcludedFromAppOpen(activity.getClass())) {
-            Log.d(config.getTag(), "⏳ App Open - Suppressed: " + activity.getClass().getSimpleName() + " is excluded in AdsConfig.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Suppressed: " + activity.getClass().getSimpleName() + " is excluded in AdsConfig.");
+            }
             return;
         }
 
         OpenAdVisibilityControl control = visibilityControlRef != null ? visibilityControlRef.get() : null;
         if (control != null && !control.canShowOpenAd()) {
-            Log.d(config.getTag(), "⏳ App Open - Suppressed by VisibilityControl.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Suppressed by VisibilityControl.");
+            }
             return;
         }
 
         final Context appContext = activity.getApplicationContext();
         AppOpenAd adToShow = appOpenAd;
         if (adToShow == null || !isAdAvailable()) {
-            Log.d(config.getTag(), "⚠️ App Open - No cached ad available. Preloading...");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⚠️ App Open - No cached ad available. Preloading...");
+            }
             requestPreload(appContext);
             return;
         }
 
         if (!activity.hasWindowFocus()) {
             if (!waitingForFocus.compareAndSet(false, true)) {
-                Log.d(config.getTag(), "⏳ App Open - Already waiting for window focus.");
+                if (config.isDebug()) {
+                    Log.d(config.getTag(), "⏳ App Open - Already waiting for window focus.");
+                }
                 return;
             }
-            Log.d(config.getTag(), "⏳ App Open - Waiting for window focus before showing...");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Waiting for window focus before showing...");
+            }
             View decorView = activity.getWindow() != null ? activity.getWindow().peekDecorView() : null;
             if (decorView != null) {
                 ViewTreeObserver vto = decorView.getViewTreeObserver();
                 if (vto.isAlive()) {
                     final WeakReference<Activity> activityRef = new WeakReference<>(activity);
-                    final ViewTreeObserver.OnWindowFocusChangeListener[] listenerRef = new ViewTreeObserver.OnWindowFocusChangeListener[1];
-                    final Runnable[] timeoutRef = new Runnable[1];
+                    final WeakReference<View> decorRef = new WeakReference<>(decorView);
+                    waitingActivityRef = activityRef;
+                    waitingDecorViewRef = decorRef;
 
-                    listenerRef[0] = new ViewTreeObserver.OnWindowFocusChangeListener() {
-                        @Override
-                        public void onWindowFocusChanged(boolean hasFocus) {
-                            if (hasFocus) {
-                                waitingForFocus.set(false);
-                                if (decorView.getViewTreeObserver().isAlive()) {
-                                    decorView.getViewTreeObserver().removeOnWindowFocusChangeListener(listenerRef[0]);
-                                }
-                                executors.mainThread().removeCallbacks(timeoutRef[0]);
-                                Activity currentActivity = activityRef.get();
-                                if (LifecycleGuard.isActivityValid(currentActivity)) {
-                                    showIfAvailable(currentActivity);
-                                }
+                    activeFocusListener = hasFocus -> {
+                        if (hasFocus) {
+                            clearFocusWait();
+                            Activity currentActivity = activityRef.get();
+                            if (LifecycleGuard.isActivityValid(currentActivity) && currentActivity.hasWindowFocus()) {
+                                showIfAvailable(currentActivity);
                             }
                         }
                     };
 
-                    timeoutRef[0] = () -> {
-                        waitingForFocus.set(false);
-                        if (decorView.getViewTreeObserver().isAlive()) {
-                            decorView.getViewTreeObserver().removeOnWindowFocusChangeListener(listenerRef[0]);
-                        }
+                    activeFocusTimeout = () -> {
+                        clearFocusWait();
                         Activity currentActivity = activityRef.get();
-                        if (LifecycleGuard.isActivityValid(currentActivity)) {
+                        if (LifecycleGuard.isActivityValid(currentActivity) && currentActivity.hasWindowFocus()) {
                             showIfAvailable(currentActivity);
                         }
                     };
 
-                    vto.addOnWindowFocusChangeListener(listenerRef[0]);
-                    executors.mainThread().postDelayed(timeoutRef[0], 1000L);
+                    vto.addOnWindowFocusChangeListener(activeFocusListener);
+                    executors.mainThread().postDelayed(activeFocusTimeout, 1000L);
                     return;
                 }
             }
             waitingForFocus.set(false);
+            return;
         }
 
         if (!fullScreenCoordinator.tryAcquireShowLock()) {
-            Log.d(config.getTag(), "⏳ App Open - Could not acquire full-screen lock. Suppressing.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Could not acquire full-screen lock. Suppressing.");
+            }
             return;
         }
 
@@ -301,28 +380,42 @@ public final class AppOpenManager {
                 executors.mainThread().execute(() -> {
                     showing.set(true);
                     lastShowTimestamp = SystemClock.elapsedRealtime();
+                    if (onAppOpenShowingHook != null) {
+                        onAppOpenShowingHook.run();
+                    }
                     OpenAdVisibilityControl currentControl = visibilityControlRef != null ? visibilityControlRef.get() : null;
                     if (currentControl != null) {
                         currentControl.hideBannerAd();
-                        Log.i(config.getTag(), "ℹ️ Banner - Temporarily hidden for App Open.");
+                        if (config.isDebug()) {
+                            Log.i(config.getTag(), "ℹ️ Banner - Temporarily hidden for App Open.");
+                        }
                     }
-                    Log.i(config.getTag(), "✅ App Open - Showing ad.");
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "✅ App Open - Showing ad.");
+                    }
                 });
             }
 
             @Override
             public void onAdDismissedFullScreenContent() {
                 executors.mainThread().execute(() -> {
+                    if (onAppOpenDismissedHook != null) {
+                        onAppOpenDismissedHook.run();
+                    }
                     OpenAdVisibilityControl currentControl = visibilityControlRef != null ? visibilityControlRef.get() : null;
                     if (currentControl != null) {
                         currentControl.showBannerAd();
-                        Log.i(config.getTag(), "ℹ️ Banner - Restored after App Open.");
+                        if (config.isDebug()) {
+                            Log.i(config.getTag(), "ℹ️ Banner - Restored after App Open.");
+                        }
                     }
 
                     showing.set(false);
                     fullScreenCoordinator.releaseShowLock();
                     lastShowTimestamp = SystemClock.elapsedRealtime();
-                    Log.i(config.getTag(), "✅ App Open - Ad dismissed. Cooldown started: " + config.getAppOpenCooldownMs() + " ms (" + (config.getAppOpenCooldownMs() / 1000L) + "s).");
+                    if (config.isDebug()) {
+                        Log.i(config.getTag(), "✅ App Open - Ad dismissed. Cooldown started: " + config.getAppOpenCooldownMs() + " ms (" + (config.getAppOpenCooldownMs() / 1000L) + "s).");
+                    }
 
                     requestPreload(appContext);
                 });
@@ -331,6 +424,9 @@ public final class AppOpenManager {
             @Override
             public void onAdFailedToShowFullScreenContent(@NonNull FullScreenContentError adError) {
                 executors.mainThread().execute(() -> {
+                    if (onAppOpenDismissedHook != null) {
+                        onAppOpenDismissedHook.run();
+                    }
                     OpenAdVisibilityControl currentControl = visibilityControlRef != null ? visibilityControlRef.get() : null;
                     if (currentControl != null) {
                         currentControl.showBannerAd();
@@ -348,6 +444,9 @@ public final class AppOpenManager {
             adToShow.show(activity);
         } catch (Exception e) {
             Log.e(config.getTag(), "❌ App Open - Exception showing ad: " + e.getMessage(), e);
+            if (onAppOpenDismissedHook != null) {
+                onAppOpenDismissedHook.run();
+            }
             showing.set(false);
             fullScreenCoordinator.releaseShowLock();
             requestPreload(appContext);
@@ -356,18 +455,24 @@ public final class AppOpenManager {
 
     public void onAppForegrounded(@NonNull Activity activity) {
         if (!hasEnteredBackground) {
-            Log.d(config.getTag(), "⚠️ App Open - Cold launch. Skipping first show.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⚠️ App Open - Cold launch. Skipping first show.");
+            }
             return;
         }
 
         if (config.isActivityExcludedFromAppOpen(activity.getClass())) {
-            Log.d(config.getTag(), "⏳ App Open - Suppressed: " + activity.getClass().getSimpleName() + " is excluded in AdsConfig on foreground.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Suppressed: " + activity.getClass().getSimpleName() + " is excluded in AdsConfig on foreground.");
+            }
             return;
         }
 
         OpenAdVisibilityControl control = visibilityControlRef != null ? visibilityControlRef.get() : null;
         if (control != null && !control.canShowOpenAd()) {
-            Log.d(config.getTag(), "⏳ App Open - Suppressed by VisibilityControl on foreground.");
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⏳ App Open - Suppressed by VisibilityControl on foreground.");
+            }
             return;
         }
 
@@ -376,19 +481,35 @@ public final class AppOpenManager {
 
     public void onAppBackgrounded(@NonNull Context context) {
         hasEnteredBackground = true;
-        long remaining = getRemainingCooldownMs();
-        long seconds = (remaining + 999L) / 1000L;
-        String cooldownInfo = isCooldownActive()
-                ? "Cooldown active: " + remaining + " ms (~" + seconds + "s left)"
-                : "Cooldown: expired / ready to show";
-
-        if (isAdAvailable()) {
-            Log.d(config.getTag(), "ℹ️ App Open - Entered background (cached ad ready in RAM | " + cooldownInfo + ").");
-            return;
+        clearFocusWait();
+        if (config.isDebug()) {
+            long remaining = getRemainingCooldownMs();
+            long seconds = (remaining + 999L) / 1000L;
+            String cooldownInfo = isCooldownActive()
+                    ? "Cooldown active: " + remaining + " ms (~" + seconds + "s left)"
+                    : "Cooldown: expired / ready to show";
+            Log.d(config.getTag(), "ℹ️ App Open - Entered background (cached=" + isAdAvailable() + " | " + cooldownInfo + ").");
         }
+    }
 
-        Log.d(config.getTag(), "⏳ App Open - Entered background (cache empty | " + cooldownInfo + "). Preloading for return...");
-        requestPreload(context);
+    private void clearFocusWait() {
+        waitingForFocus.set(false);
+        if (activeFocusTimeout != null) {
+            executors.mainThread().removeCallbacks(activeFocusTimeout);
+            activeFocusTimeout = null;
+        }
+        if (activeFocusListener != null) {
+            View decorView = waitingDecorViewRef != null ? waitingDecorViewRef.get() : null;
+            if (decorView != null) {
+                ViewTreeObserver vto = decorView.getViewTreeObserver();
+                if (vto.isAlive()) {
+                    vto.removeOnWindowFocusChangeListener(activeFocusListener);
+                }
+            }
+            activeFocusListener = null;
+        }
+        waitingActivityRef = null;
+        waitingDecorViewRef = null;
     }
 
     private boolean wasLoadTimeLessThanTTL() {

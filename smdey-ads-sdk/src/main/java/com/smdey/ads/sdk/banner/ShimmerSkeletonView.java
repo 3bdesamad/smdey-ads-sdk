@@ -10,6 +10,7 @@ import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.View;
 import android.view.animation.AccelerateDecelerateInterpolator;
+import android.view.animation.Interpolator;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -25,6 +26,7 @@ public final class ShimmerSkeletonView extends View {
     private static final float MIN_ALPHA = 0.45f;
     private static final float MAX_ALPHA = 1.0f;
     private static final long PULSE_DURATION_MS = 550L;
+    private static final Interpolator PULSE_INTERPOLATOR = new AccelerateDecelerateInterpolator();
 
     private final Paint skeletonPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF iconRect = new RectF();
@@ -103,7 +105,7 @@ public final class ShimmerSkeletonView extends View {
         pulseAnimator.setDuration(PULSE_DURATION_MS);
         pulseAnimator.setRepeatCount(ValueAnimator.INFINITE);
         pulseAnimator.setRepeatMode(ValueAnimator.REVERSE);
-        pulseAnimator.setInterpolator(new AccelerateDecelerateInterpolator());
+        pulseAnimator.setInterpolator(PULSE_INTERPOLATOR);
     }
 
     @Override
@@ -177,6 +179,21 @@ public final class ShimmerSkeletonView extends View {
         super.onVisibilityChanged(changedView, visibility);
         if (getVisibility() == VISIBLE) {
             if (isShimmering) {
+                startShimmer();
+            }
+        } else {
+            if (pulseAnimator != null) {
+                pulseAnimator.cancel();
+                pulseAnimator = null;
+            }
+        }
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == VISIBLE) {
+            if (isShimmering && getVisibility() == VISIBLE) {
                 startShimmer();
             }
         } else {
