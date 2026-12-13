@@ -72,7 +72,7 @@ public final class AdsSdk {
         }
 
         if (config.isDebug()) {
-            Log.i(config.getTag(), "✅ AdsSdk - Initialized (v1.0.7 Next-Gen).");
+            Log.i(config.getTag(), "✅ AdsSdk - Initialized (v1.0.8 Next-Gen).");
         }
     }
 
