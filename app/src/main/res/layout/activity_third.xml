@@ -30,7 +30,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="@string/title_activity_third"
-                android:fontFamily="@font/quick_sand_bold"
+                app:fontFamily="@font/quick_sand_bold"
                 android:textSize="22sp"
                 android:textColor="@color/textColor"
                 android:layout_marginBottom="@dimen/dimen_24" />
@@ -39,7 +39,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="This screen tests the Large Native Ad with MediaView (Video/Graphic) alongside banner retention across deep screen navigation."
-                android:fontFamily="@font/quick_sand_regular"
+                app:fontFamily="@font/quick_sand_regular"
                 android:textSize="15sp"
                 android:textColor="@color/tintColor"
                 android:gravity="center"
@@ -50,14 +50,15 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginBottom="@dimen/dimen_24"
-                app:ad_layout="@layout/layout_native_ad_large" />
+                app:ad_layout="@layout/layout_native_ad_large"
+                app:ad_skeleton_height="310dp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnBackToSecond"
                 android:layout_width="match_parent"
                 android:layout_height="54dp"
                 android:text="@string/back_to_second"
-                android:fontFamily="@font/quick_sand_bold"
+                app:fontFamily="@font/quick_sand_bold"
                 android:layout_marginBottom="@dimen/dimen_12" />
 
             <com.google.android.material.button.MaterialButton
@@ -65,7 +66,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="54dp"
                 android:text="@string/back_to_main"
-                android:fontFamily="@font/quick_sand_bold"
+                app:fontFamily="@font/quick_sand_bold"
                 style="?attr/materialButtonOutlinedStyle"
                 android:layout_marginBottom="@dimen/dimen_12" />
 

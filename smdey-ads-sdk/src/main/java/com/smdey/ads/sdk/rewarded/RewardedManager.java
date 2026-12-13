@@ -2,6 +2,7 @@ package com.smdey.ads.sdk.rewarded;
 
 import android.app.Activity;
 import android.content.Context;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.MainThread;
@@ -30,6 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class RewardedManager {
 
+    private static final long CACHE_TTL_MS = 55L * 60L * 1000L;
+
     /**
      * Callback for asynchronous Rewarded ad load requests.
      * Guaranteed to execute on the Android UI (Main) thread.
@@ -51,6 +54,7 @@ public final class RewardedManager {
     private final AtomicBoolean showing = new AtomicBoolean(false);
     private final List<OnLoadListener> pendingLoadListeners = new ArrayList<>();
     private volatile RewardedAd rewardedAd;
+    private volatile long lastLoadTimestamp = 0L;
 
     public RewardedManager(@NonNull AdsConfig config,
                            @NonNull SdkGate sdkGate,
@@ -67,12 +71,20 @@ public final class RewardedManager {
     }
 
     public boolean isAdReady() {
+        if (rewardedAd != null && !wasLoadTimeLessThanTTL()) {
+            rewardedAd = null;
+            lastLoadTimestamp = 0L;
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⌛ Rewarded - Cached ad expired (>55m). Discarding.");
+            }
+        }
         return rewardedAd != null && !config.isAdsRemoved();
     }
 
     public void clearCachedAd() {
         executors.mainThread().execute(() -> {
             rewardedAd = null;
+            lastLoadTimestamp = 0L;
             dispatchLoadFailed();
         });
     }
@@ -80,6 +92,7 @@ public final class RewardedManager {
     public void onActivityDestroyed(@NonNull Activity activity) {
         if (config.isAdsRemoved()) {
             rewardedAd = null;
+            lastLoadTimestamp = 0L;
         }
     }
 
@@ -168,11 +181,13 @@ public final class RewardedManager {
                 executors.mainThread().execute(() -> {
                     if (config.isAdsRemoved()) {
                         rewardedAd = null;
+                        lastLoadTimestamp = 0L;
                         loading.set(false);
                         dispatchLoadFailed();
                         return;
                     }
                     rewardedAd = ad;
+                    lastLoadTimestamp = SystemClock.elapsedRealtime();
                     loading.set(false);
                     if (config.isDebug()) {
                         Log.i(config.getTag(), "✅ Rewarded - Loaded successfully (Next-Gen).");
@@ -185,6 +200,7 @@ public final class RewardedManager {
             public void onAdFailedToLoad(@NonNull LoadAdError loadAdError) {
                 executors.mainThread().execute(() -> {
                     rewardedAd = null;
+                    lastLoadTimestamp = 0L;
                     loading.set(false);
                     Log.w(config.getTag(), "❌ Rewarded - Failed to load: " + loadAdError.getMessage());
                     dispatchLoadFailed();
@@ -196,10 +212,11 @@ public final class RewardedManager {
     public void showAd(@NonNull Activity activity, @NonNull OnRewardEarnedListener rewardListener) {
         if (config.isAdsRemoved()) {
             rewardedAd = null;
+            lastLoadTimestamp = 0L;
             return;
         }
 
-        if (!LifecycleGuard.isActivityValid(activity) || !config.isRewardedEnabled() || rewardedAd == null) {
+        if (!LifecycleGuard.isActivityValid(activity) || !config.isRewardedEnabled() || !isAdReady()) {
             Log.w(config.getTag(), "⚠️ Rewarded - Not ready to show.");
             return;
         }
@@ -217,6 +234,7 @@ public final class RewardedManager {
         final Context appContext = activity.getApplicationContext();
         RewardedAd ad = rewardedAd;
         rewardedAd = null;
+        lastLoadTimestamp = 0L;
 
         ad.setAdEventCallback(new RewardedAdEventCallback() {
             @Override
@@ -307,5 +325,9 @@ public final class RewardedManager {
         if (listener != null) {
             executors.mainThread().execute(listener::onFailed);
         }
+    }
+
+    private boolean wasLoadTimeLessThanTTL() {
+        return lastLoadTimestamp > 0L && (SystemClock.elapsedRealtime() - lastLoadTimestamp) < CACHE_TTL_MS;
     }
 }

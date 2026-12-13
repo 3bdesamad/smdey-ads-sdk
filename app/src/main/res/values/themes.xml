@@ -15,6 +15,7 @@
 
         <!-- Set the default Font -->
         <item name="android:fontFamily">@font/quick_sand_regular</item>
+        <item name="fontFamily">@font/quick_sand_regular</item>
         <!-- Remove padding from Font -->
         <item name="android:includeFontPadding">false</item>
         <!-- Set the default style for MaterialButton -->
@@ -33,6 +34,7 @@
     <!-- Toolbar Change font and text size -->
     <style name="toolbarAppearance">
         <item name="android:fontFamily">@font/quick_sand_bold</item>
+        <item name="fontFamily">@font/quick_sand_bold</item>
         <item name="android:includeFontPadding">false</item>
         <item name="android:textSize">@dimen/dimen_20</item>
         <item name="android:textColor">@color/textColor</item>

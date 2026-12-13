@@ -58,6 +58,13 @@ public final class AdsSdk {
         this.appOpenManager.setBannerLockCallbacks(bannerManager::onAppOpenShowing, bannerManager::onAppOpenDismissed);
         this.nativeAdManager = new NativeAdManager(config, sdkGate, consentManager);
         NetworkStateMonitor.init(appContext);
+        AppExecutors.getInstance().background().execute(() -> {
+            try {
+                consentManager.canRequestAds();
+            } catch (Exception e) {
+                Log.e(config.getTag(), "❌ Consent - Failed to pre-warm UMP consent state.", e);
+            }
+        });
 
         if (context instanceof Application) {
             registerLifecycleCallbacks((Application) context);

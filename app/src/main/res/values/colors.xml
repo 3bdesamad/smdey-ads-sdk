@@ -33,6 +33,7 @@
     <color name="ads_native_body">@color/tintColor</color>
     <color name="ads_native_cta_bg">@color/blue_500</color>
     <color name="ads_native_cta_text">@color/white</color>
+    <color name="ads_native_cta_ripple">#33FFFFFF</color>
     <color name="ads_native_skeleton">@color/hintColor</color>
     <color name="ads_native_badge_bg">@color/yellow_500</color>
     <color name="ads_native_badge_text">@color/white</color>

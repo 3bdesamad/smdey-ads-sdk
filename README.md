@@ -1,12 +1,12 @@
 # Smdey Ads Android SDK 🚀
 
-A high-performance, lifecycle-safe, and low-end device optimized Google Mobile Ads (GMA Next-Gen 1.5.0) & UMP (GDPR) Consent library for Android.
+A high-performance, lifecycle-safe, and low-end device optimized Google Mobile Ads (GMA Next-Gen 1.7.0) & UMP (GDPR) Consent library for Android.
 
 [![JitPack](https://img.shields.io/badge/JitPack-1.0.7-brightgreen.svg)](https://jitpack.io/#3bdesamad/smdey-ads-sdk)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![MinSdk](https://img.shields.io/badge/MinSdk-28-green.svg)](https://developer.android.com)
 [![TargetSdk](https://img.shields.io/badge/TargetSdk-37-brightgreen.svg)](https://developer.android.com)
-[![GMA Next-Gen](https://img.shields.io/badge/GMA_Next--Gen-1.5.0-blue.svg)](https://developers.google.com/admob/android/next-gen)
+[![GMA Next-Gen](https://img.shields.io/badge/GMA_Next--Gen-1.7.0-blue.svg)](https://developers.google.com/admob/android/next-gen)
 
 ---
 
@@ -21,7 +21,7 @@ A high-performance, lifecycle-safe, and low-end device optimized Google Mobile A
 - 📱 **Lifecycle-Aware App Open Ads**: Automatic foreground detection via `ProcessLifecycleOwner`, configurable cooldown timer, startup preload delay, and window focus guard.
 - 🛡️ **Google UMP (GDPR) Ready**: European Economic Area (EEA) consent gathering and Privacy Options form management built-in.
 - 🛡️ **Test Device & Safe Debugging**: Supply test ad units in debug builds or configure `.setTestDeviceId("...")` to safely test without risking policy strikes.
-- 💎 **Dynamic In-App Purchase Provider**: Supply `.setAdsRemovedProvider(SharedPref.getInstance(this)::isAdsRemoved)` to instantly disable all ad requests and views across the app.
+- 💎 **Dynamic In-App Purchase Provider**: Supply `.setAdsRemovedProvider(() -> SharedPref.getInstance(this).isAdsRemoved())` to instantly disable all ad requests and views across the app.
 - 🚫 **Declarative Activity Exclusion**: Easily suppress App Open ads on selected screens (e.g., Splash, Onboarding, Paywalls).
 
 ---
@@ -48,7 +48,7 @@ In your `app/build.gradle`:
 ```groovy
 dependencies {
     // GMA Next-Gen SDK & UMP runtime dependencies (controlled by your app)
-    implementation 'com.google.android.libraries.ads.mobile.sdk:ads-mobile-sdk:1.5.0'
+    implementation 'com.google.android.libraries.ads.mobile.sdk:ads-mobile-sdk:1.7.0'
     implementation 'com.google.android.ump:user-messaging-platform:4.0.0'
 
     // Smdey Ads SDK
@@ -98,7 +98,7 @@ public class MyApplication extends Application {
                 .setLoadingOverlayTimeoutMs(4000L)     // 4s max wait for interstitial loading overlay
                 .setBannerRetryCooldownMs(15000L)      // 15s retry cooldown after banner failure
                 //.setTestDeviceId("YOUR_HASHED_TEST_DEVICE_ID")
-                .setAdsRemovedProvider(SharedPref.getInstance(this)::isAdsRemoved) // VIP / In-App Purchase provider
+                .setAdsRemovedProvider(() -> SharedPref.getInstance(this).isAdsRemoved()) // Lazy VIP / In-App Purchase provider
                 .setLoadingOverlayProvider(Dialogs::showLoadingAd) // Custom loading dialog
                 .build();
 
@@ -145,14 +145,16 @@ Add `SmartNativeAdView` directly in your XML with your preferred template layout
     android:id="@+id/smartNativeAdMedium"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    app:ad_layout="@layout/layout_native_ad_medium" />
+    app:ad_layout="@layout/layout_native_ad_medium"
+    app:ad_skeleton_height="140dp" />
 
 <!-- 3. Large Native Ad (Full card with MediaView for video & graphic ads) -->
 <com.smdey.ads.sdk.nativead.SmartNativeAdView
     android:id="@+id/smartNativeAdLarge"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    app:ad_layout="@layout/layout_native_ad_large" />
+    app:ad_layout="@layout/layout_native_ad_large"
+    app:ad_skeleton_height="310dp" />
 ```
 
 #### How it works:
@@ -295,7 +297,7 @@ binding.btnPrivacyOptions.setOnClickListener(v -> {
 Configure the dynamic provider in `AdsConfig`:
 ```java
 new AdsConfig.Builder(...)
-    .setAdsRemovedProvider(SharedPref.getInstance(this)::isAdsRemoved)
+    .setAdsRemovedProvider(() -> SharedPref.getInstance(this).isAdsRemoved())
     .build();
 ```
 Whenever `isAdsRemoved()` returns `true`, all ad requests, banners, and full-screen interstitials are instantly disabled across the entire application with zero performance penalty.
@@ -310,8 +312,14 @@ new AdsConfig.Builder(...)
     .setLoadingOverlayProvider(new AdLoadingOverlayProvider() {
         @Override
         public Dialog showLoading(@NonNull Activity activity) {
-            Dialog dialog = new Dialog(activity, R.style.TransparentDialog);
+            Dialog dialog = new Dialog(activity);
             dialog.setContentView(R.layout.dialog_loading_ad);
+            Window window = dialog.getWindow();
+            if (window != null) {
+                window.setBackgroundDrawableResource(android.R.color.transparent);
+                window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                window.setDimAmount(0.85f);
+            }
             dialog.setCancelable(false);
             dialog.show();
             return dialog;

@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdView xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/nativeAdView"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
@@ -115,22 +114,23 @@
             android:textColor="@color/ads_native_body"
             android:textSize="13sp" />
 
-        <!-- Full-Width Call-to-Action Button -->
-        <com.google.android.material.button.MaterialButton
+        <!-- Full-Width Call-to-Action Button (Fast Low-End Inflation) -->
+        <TextView
             android:id="@+id/ad_call_to_action"
             android:layout_width="match_parent"
             android:layout_height="44dp"
             android:layout_marginTop="10dp"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
+            android:background="@drawable/bg_native_cta"
+            android:clickable="true"
+            android:ellipsize="end"
+            android:focusable="true"
+            android:gravity="center"
+            android:maxLines="1"
             android:paddingHorizontal="16dp"
-            android:paddingVertical="0dp"
+            android:textAllCaps="false"
             android:textColor="@color/ads_native_cta_text"
             android:textSize="14sp"
-            android:textStyle="bold"
-            app:backgroundTint="@color/ads_native_cta_bg"
-            app:cornerRadius="@dimen/ads_native_cta_radius"
-            app:rippleColor="#33FFFFFF" />
+            android:textStyle="bold" />
 
     </LinearLayout>
 

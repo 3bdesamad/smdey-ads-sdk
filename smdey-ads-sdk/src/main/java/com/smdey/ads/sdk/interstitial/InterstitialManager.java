@@ -3,6 +3,7 @@ package com.smdey.ads.sdk.interstitial;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -30,6 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class InterstitialManager {
 
+    private static final long CACHE_TTL_MS = 55L * 60L * 1000L;
+
     private final AdsConfig config;
     private final SdkGate sdkGate;
     private final ConsentManager consentManager;
@@ -40,6 +43,7 @@ public final class InterstitialManager {
     private final AtomicBoolean ownsFullScreenLock = new AtomicBoolean(false);
     private int clickCount = 0;
     private volatile InterstitialAd interstitialAd;
+    private volatile long lastLoadTimestamp = 0L;
     private Dialog loadingDialog;
     private Runnable loadingTimeoutRunnable;
     private PendingShowRequest pendingShowRequest;
@@ -75,12 +79,20 @@ public final class InterstitialManager {
     }
 
     public boolean isAdReady() {
-        return interstitialAd != null;
+        if (interstitialAd != null && !wasLoadTimeLessThanTTL()) {
+            interstitialAd = null;
+            lastLoadTimestamp = 0L;
+            if (config.isDebug()) {
+                Log.d(config.getTag(), "⌛ Interstitial - Cached ad expired (>55m). Discarding.");
+            }
+        }
+        return interstitialAd != null && !config.isAdsRemoved();
     }
 
     public void preloadAd(@NonNull Context context) {
         if (config.isAdsRemoved()) {
             interstitialAd = null;
+            lastLoadTimestamp = 0L;
             return;
         }
         if (!config.isInterstitialEnabled() || isAdReady() || loading.get() || !NetworkStateMonitor.isOnline()) {
@@ -198,6 +210,7 @@ public final class InterstitialManager {
     public void clearCachedAd() {
         executors.mainThread().execute(() -> {
             interstitialAd = null;
+            lastLoadTimestamp = 0L;
             if (!showing.get() && pendingShowRequest != null) {
                 failPendingRequest();
             }
@@ -244,7 +257,7 @@ public final class InterstitialManager {
             return;
         }
 
-        if (interstitialAd == null && !NetworkStateMonitor.isOnline()) {
+        if (!isAdReady() && !NetworkStateMonitor.isOnline()) {
             complete(continuationCallback);
             navigate(navigationCallback);
             return;
@@ -265,7 +278,7 @@ public final class InterstitialManager {
 
         pendingShowRequest = new PendingShowRequest(activity, continuationCallback, navigationCallback);
 
-        if (interstitialAd != null) {
+        if (isAdReady()) {
             executors.mainThread().execute(this::maybeShowPendingAd);
             return;
         }
@@ -310,12 +323,14 @@ public final class InterstitialManager {
                     loading.set(false);
                     if (config.isAdsRemoved()) {
                         interstitialAd = null;
+                        lastLoadTimestamp = 0L;
                         if (pendingShowRequest != null) {
                             failPendingRequest();
                         }
                         return;
                     }
                     interstitialAd = ad;
+                    lastLoadTimestamp = SystemClock.elapsedRealtime();
                     if (config.isDebug()) {
                         Log.i(config.getTag(), "✅ Interstitial - Loaded and cached in RAM (Next-Gen).");
                     }
@@ -327,6 +342,7 @@ public final class InterstitialManager {
             public void onAdFailedToLoad(@NonNull LoadAdError loadAdError) {
                 executors.mainThread().execute(() -> {
                     interstitialAd = null;
+                    lastLoadTimestamp = 0L;
                     loading.set(false);
                     Log.w(config.getTag(), "❌ Interstitial - Load failed: " + loadAdError.getMessage());
                     if (pendingShowRequest != null) {
@@ -342,7 +358,7 @@ public final class InterstitialManager {
             return;
         }
 
-        if (interstitialAd == null) {
+        if (!isAdReady()) {
             failPendingRequest();
             return;
         }
@@ -358,6 +374,7 @@ public final class InterstitialManager {
 
         InterstitialAd ad = interstitialAd;
         interstitialAd = null;
+        lastLoadTimestamp = 0L;
 
         ad.setAdEventCallback(new InterstitialAdEventCallback() {
             @Override
@@ -478,5 +495,9 @@ public final class InterstitialManager {
         if (callback != null) {
             executors.mainThread().execute(callback::navigate);
         }
+    }
+
+    private boolean wasLoadTimeLessThanTTL() {
+        return lastLoadTimestamp > 0L && (SystemClock.elapsedRealtime() - lastLoadTimestamp) < CACHE_TTL_MS;
     }
 }

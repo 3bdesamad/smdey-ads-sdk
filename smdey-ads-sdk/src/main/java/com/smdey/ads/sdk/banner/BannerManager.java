@@ -397,6 +397,11 @@ public final class BannerManager {
             if (sharedAdView.getParent() instanceof ViewGroup) {
                 ((ViewGroup) sharedAdView.getParent()).removeView(sharedAdView);
             }
+            try {
+                sharedAdView.destroy();
+            } catch (Exception e) {
+                Log.e(config.getTag(), "❌ Banner - Failed to destroy AdView.", e);
+            }
             sharedAdView = null;
         }
         contextWrapper = null;

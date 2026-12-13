@@ -2,5 +2,6 @@
 <resources>
     <declare-styleable name="SmartNativeAdView">
         <attr name="ad_layout" format="reference" />
+        <attr name="ad_skeleton_height" format="dimension" />
     </declare-styleable>
 </resources>

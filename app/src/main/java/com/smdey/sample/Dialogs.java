@@ -22,12 +22,14 @@ import com.google.android.material.shape.MaterialShapeDrawable;
 import com.google.android.material.shape.ShapeAppearanceModel;
 import com.smdey.sample.databinding.DialogLoadingAdBinding;
 
+import java.util.Random;
+
 public class Dialogs {
 
     private static final float DIM_DARK = 0.15f;
     private static final float DIM_LIGHT = 1f;
     private static String[] cachedAdPhrases = null;
-    private static final java.util.Random random = new java.util.Random();
+    private static final Random random = new Random();
 
     public static AlertDialog dialogLoadingAd(Activity activity) {
         if (!isValidActivity(activity)) return null;
@@ -53,10 +55,9 @@ public class Dialogs {
         Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawableResource(android.R.color.transparent);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.setDimAmount(0.85f);
         }
-
-        dimBackground(activity, DIM_DARK);
-        dialog.setOnDismissListener(dialogOnClick -> restoreBackground(activity));
 
         dialog.setCancelable(false);
         dialog.setCanceledOnTouchOutside(false);

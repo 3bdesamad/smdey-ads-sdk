@@ -303,7 +303,8 @@ public final class SmartBannerView extends FrameLayout implements DefaultLifecyc
     }
 
     private void scheduleAttachOrLoad() {
-        long delayMs = !initialColdStartDone ? 2000L : 300L;
+        boolean sdkAlreadyReady = AdsSdk.isInitialized() && AdsSdk.getInstance().sdk().isReady();
+        long delayMs = (!initialColdStartDone && !sdkAlreadyReady) ? 2000L : 300L;
         initialColdStartDone = true;
         scheduleAttachOrLoad(delayMs);
     }

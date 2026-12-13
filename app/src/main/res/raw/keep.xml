@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@id/nativeAdView,@id/ad_headline,@id/ad_call_to_action,@id/ad_app_icon,@id/ad_body,@id/ad_stars,@id/ad_advertiser,@id/ad_media,@font/*,@drawable/*,@raw/*"
+    tools:shrinkMode="safe" />

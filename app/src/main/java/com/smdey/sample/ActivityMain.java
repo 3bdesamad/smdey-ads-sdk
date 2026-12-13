@@ -76,6 +76,12 @@ public class ActivityMain extends BaseActivity {
                 });
             }
         });
+
+        binding.getRoot().post(() -> {
+            if (isSafeToUpdate()) {
+                reportFullyDrawn();
+            }
+        });
     }
 
     private void showRewardedAd() {

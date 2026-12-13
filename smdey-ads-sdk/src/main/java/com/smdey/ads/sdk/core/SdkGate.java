@@ -3,6 +3,7 @@ package com.smdey.ads.sdk.core;
 import android.app.Activity;
 import android.content.Context;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -31,9 +32,12 @@ public final class SdkGate {
         FAILED
     }
 
+    private static final long SAFE_STARTUP_WINDOW_MS = 2000L;
+
     private final Context appContext;
     private final AdsConfig config;
     private final ConsentManager consentManager;
+    private final long initTimestamp = SystemClock.elapsedRealtime();
     private final AtomicReference<State> state = new AtomicReference<>(State.IDLE);
     private final AtomicBoolean startupStable = new AtomicBoolean(false);
     private final AtomicBoolean initScheduled = new AtomicBoolean(false);
@@ -199,14 +203,20 @@ public final class SdkGate {
             return;
         }
 
-        long delay = 2000L; // Safe deferral to match 2.0s startup window and prevent storage I/O contention
+        long elapsed = SystemClock.elapsedRealtime() - initTimestamp;
+        long delay = Math.max(0L, SAFE_STARTUP_WINDOW_MS - elapsed); // Safe deferral within 2.0s startup window without extra post-GDPR wait
         state.set(State.WAITING_SAFE_WINDOW);
 
-        AppExecutors.getInstance().mainThread().postDelayed(() ->
-                Looper.myQueue().addIdleHandler(() -> {
-                    startInitialization();
-                    return false;
-                }), delay);
+        Runnable idleInitTask = () -> Looper.myQueue().addIdleHandler(() -> {
+            startInitialization();
+            return false;
+        });
+
+        if (delay > 0L) {
+            AppExecutors.getInstance().mainThread().postDelayed(idleInitTask, delay);
+        } else {
+            AppExecutors.getInstance().mainThread().execute(idleInitTask);
+        }
     }
 
     private void startInitialization() {

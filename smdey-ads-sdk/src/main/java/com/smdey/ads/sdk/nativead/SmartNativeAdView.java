@@ -51,16 +51,18 @@ public final class SmartNativeAdView extends FrameLayout implements DefaultLifec
     }
 
     private void init(@NonNull Context context, @Nullable AttributeSet attrs) {
+        int defaultHeight = (int) (70 * context.getResources().getDisplayMetrics().density + 0.5f);
+        int skeletonHeightPx = defaultHeight;
         if (attrs != null) {
             TypedArray a = context.obtainStyledAttributes(attrs, R.styleable.SmartNativeAdView);
             adLayoutResId = a.getResourceId(R.styleable.SmartNativeAdView_ad_layout, 0);
+            skeletonHeightPx = a.getDimensionPixelSize(R.styleable.SmartNativeAdView_ad_skeleton_height, defaultHeight);
             a.recycle();
         }
 
         // 1. Create native hardware-accelerated GPU pulse skeleton
         skeletonView = new ShimmerSkeletonView(context);
-        int defaultHeight = (int) (70 * context.getResources().getDisplayMetrics().density);
-        addView(skeletonView, new LayoutParams(LayoutParams.MATCH_PARENT, defaultHeight));
+        addView(skeletonView, new LayoutParams(LayoutParams.MATCH_PARENT, skeletonHeightPx));
 
         if (isInEditMode()) {
             return;
@@ -263,6 +265,26 @@ public final class SmartNativeAdView extends FrameLayout implements DefaultLifec
         if (currentNativeAd != null) {
             currentNativeAd.destroy();
             currentNativeAd = null;
+        }
+    }
+
+    @Override
+    public void onResume(@NonNull LifecycleOwner owner) {
+        if (AdsSdk.isInitialized()) {
+            AdsConfig cfg = AdsSdk.getInstance().getConfig();
+            if (cfg.isAdsRemoved() || !cfg.isNativeEnabled()) {
+                loadGeneration++;
+                destroyCurrentAd();
+                if (currentRootView != null) {
+                    removeView(currentRootView);
+                    currentRootView = null;
+                }
+                hideAll();
+                return;
+            }
+        }
+        if (skeletonView != null && skeletonView.getVisibility() == VISIBLE && currentNativeAd == null) {
+            skeletonView.startShimmer();
         }
     }
 
